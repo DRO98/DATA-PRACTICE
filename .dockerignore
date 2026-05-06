@@ -1,6 +1,4 @@
-data
 .git
-spark
 hadoop
 elasticsearch
 kafka
@@ -10,5 +8,4 @@ spark-warehouse
 tmp
 zeppelin
 elasticsearch-hadoop
-models
 lib

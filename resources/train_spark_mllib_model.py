@@ -1,190 +1,281 @@
-# !/usr/bin/env python
+#!/usr/bin/env python3
+"""
+train_spark_mllib_model.py  (versión Lakehouse — Puntos 1 y 4)
+===============================================================
+Entrena el modelo RandomForest leyendo desde Iceberg (MinIO).
 
-import sys, os, re
-from os import environ
+UBICACIÓN EN EL REPO: practica_creativa/resources/train_spark_mllib_model.py
+  (reemplaza el fichero original en el mismo path)
 
-# Pass date and base path to main() from airflow
-def main(base_path):
-  
-  # Default to "."
-  try: base_path
-  except NameError: base_path = "."
-  if not base_path:
-    base_path = "."
-  
-  APP_NAME = "train_spark_mllib_model.py"
-  
-  # If there is no SparkSession, create the environment
-  try:
-    sc and spark
-  except (NameError, UnboundLocalError) as e:
-    import findspark
-    findspark.init()
-    import pyspark
-    import pyspark.sql
-    
-    sc = pyspark.SparkContext()
-    spark = pyspark.sql.SparkSession(sc).builder.appName(APP_NAME).getOrCreate()
-  
-  #
-  # {
-  #   "ArrDelay":5.0,"CRSArrTime":"2015-12-31T03:20:00.000-08:00","CRSDepTime":"2015-12-31T03:05:00.000-08:00",
-  #   "Carrier":"WN","DayOfMonth":31,"DayOfWeek":4,"DayOfYear":365,"DepDelay":14.0,"Dest":"SAN","Distance":368.0,
-  #   "FlightDate":"2015-12-30T16:00:00.000-08:00","FlightNum":"6109","Origin":"TUS"
-  # }
-  #
-  from pyspark.sql.types import StringType, IntegerType, FloatType, DoubleType, DateType, TimestampType
-  from pyspark.sql.types import StructType, StructField
-  from pyspark.sql.functions import udf
-  
-  schema = StructType([
-    StructField("ArrDelay", DoubleType(), True),     # "ArrDelay":5.0
-    StructField("CRSArrTime", TimestampType(), True),    # "CRSArrTime":"2015-12-31T03:20:00.000-08:00"
-    StructField("CRSDepTime", TimestampType(), True),    # "CRSDepTime":"2015-12-31T03:05:00.000-08:00"
-    StructField("Carrier", StringType(), True),     # "Carrier":"WN"
-    StructField("DayOfMonth", IntegerType(), True), # "DayOfMonth":31
-    StructField("DayOfWeek", IntegerType(), True),  # "DayOfWeek":4
-    StructField("DayOfYear", IntegerType(), True),  # "DayOfYear":365
-    StructField("DepDelay", DoubleType(), True),     # "DepDelay":14.0
-    StructField("Dest", StringType(), True),        # "Dest":"SAN"
-    StructField("Distance", DoubleType(), True),     # "Distance":368.0
-    StructField("FlightDate", DateType(), True),    # "FlightDate":"2015-12-30T16:00:00.000-08:00"
-    StructField("FlightNum", StringType(), True),   # "FlightNum":"6109"
-    StructField("Origin", StringType(), True),      # "Origin":"TUS"
-  ])
-  
-  input_path = "{}/data/simple_flight_delay_features.jsonl.bz2".format(
-    base_path
-  )
-  features = spark.read.json(input_path, schema=schema)
-  features.first()
-  
-  #
-  # Check for nulls in features before using Spark ML
-  #
-  null_counts = [(column, features.where(features[column].isNull()).count()) for column in features.columns]
-  cols_with_nulls = filter(lambda x: x[1] > 0, null_counts)
-  print(list(cols_with_nulls))
-  
-  #
-  # Add a Route variable to replace FlightNum
-  #
-  from pyspark.sql.functions import lit, concat
-  features_with_route = features.withColumn(
-    'Route',
-    concat(
-      features.Origin,
-      lit('-'),
-      features.Dest
+FIX: usa iceberg-spark-runtime-4.0_2.13:1.10.1 (compatible con Spark 4.1.1)
+     El runtime 3.5 da NoSuchMethodError: SQLContext.conf() en Spark 4.x
+
+Uso (desde la raíz del proyecto):
+  bash run_lakehouse.sh train
+
+  O directamente:
+  spark-submit \\
+    --master local[*] \\
+    --packages org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,\\
+org.apache.hadoop:hadoop-aws:3.3.4,\\
+com.amazonaws:aws-java-sdk-bundle:1.12.262 \\
+    --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \\
+    --conf spark.sql.catalog.lakehouse=org.apache.iceberg.spark.SparkCatalog \\
+    --conf spark.sql.catalog.lakehouse.type=hadoop \\
+    --conf spark.sql.catalog.lakehouse.warehouse=s3a://lakehouse/ \\
+    --conf spark.hadoop.fs.s3a.endpoint=http://localhost:9000 \\
+    --conf spark.hadoop.fs.s3a.access.key=minioadmin \\
+    --conf spark.hadoop.fs.s3a.secret.key=minioadmin123 \\
+    --conf spark.hadoop.fs.s3a.path.style.access=true \\
+    --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem \\
+    resources/train_spark_mllib_model.py
+"""
+
+import os
+import sys
+from pyspark.ml import Pipeline
+from pyspark.ml.classification import RandomForestClassifier
+from pyspark.ml.feature import StringIndexer, VectorAssembler, OneHotEncoder
+from pyspark.ml.evaluation import (
+    BinaryClassificationEvaluator,
+    MulticlassClassificationEvaluator,
+)
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, when
+
+# ── Configuración ─────────────────────────────────────────────────────────────
+PROJECT_HOME     = os.environ.get("PROJECT_HOME", "/home/alejandro.cuevas/practica_creativa")
+MINIO_ENDPOINT   = os.environ.get("MINIO_ENDPOINT", "http://localhost:9000")
+MINIO_ACCESS     = os.environ.get("MINIO_ACCESS", "minioadmin")
+MINIO_SECRET     = os.environ.get("MINIO_SECRET", "minioadmin123")
+LAKEHOUSE_BUCKET = "lakehouse"
+
+# Tabla Iceberg de entrada (creada por setup_lakehouse.py)
+FLIGHTS_TABLE = "lakehouse.flights.data"
+
+# Ruta local donde MakePrediction.scala espera el modelo (base_path + /models/...)
+# Ajusta el nombre si tu scala usa otro directorio de modelo
+MODEL_LOCAL_PATH = os.path.join(PROJECT_HOME, "models", "spark_random_forest_classifier_new")
+
+# Copia adicional en MinIO (Punto 4 — Lakehouse)
+MODEL_S3_PATH = f"s3a://{LAKEHOUSE_BUCKET}/models/spark_random_forest_classifier_new"
+
+
+def create_spark_session():
+    return (
+        SparkSession.builder
+        .appName("TrainFlightDelayModel_Lakehouse")
+        # ── Iceberg (4.0 runtime para Spark 4.x) ─────────────────────────
+        .config("spark.sql.extensions",
+                "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+        .config("spark.sql.catalog.lakehouse",
+                "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.lakehouse.type", "hadoop")
+        .config("spark.sql.catalog.lakehouse.warehouse",
+                f"s3a://{LAKEHOUSE_BUCKET}/")
+        # ── MinIO / S3A ───────────────────────────────────────────────────
+        .config("spark.hadoop.fs.s3a.endpoint",        MINIO_ENDPOINT)
+        .config("spark.hadoop.fs.s3a.access.key",      MINIO_ACCESS)
+        .config("spark.hadoop.fs.s3a.secret.key",      MINIO_SECRET)
+        .config("spark.hadoop.fs.s3a.path.style.access", "true")
+        .config("spark.hadoop.fs.s3a.impl",
+                "org.apache.hadoop.fs.s3a.S3AFileSystem")
+        .config("spark.hadoop.fs.s3a.aws.credentials.provider",
+                "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
+        # Corregir properties que en algunos Hadoop vienen con sufijos ("60s", "24h")
+        # y provocan NumberFormatException; definir como enteros (segundos/milisegundos)
+        .config("spark.hadoop.fs.s3a.threads.keepalivetime", "60")
+        .config("spark.hadoop.fs.s3a.connection.establish.timeout", "30000")  # 30s en ms
+        .config("spark.hadoop.fs.s3a.connection.timeout", "200000")  # 200s en ms
+        .config("spark.hadoop.fs.s3a.connection.ttl", "300000")  # 5m en ms
+        .config("spark.hadoop.fs.s3a.assumed.role.session.duration", "1800000")  # 30m en ms
+        .config("spark.hadoop.fs.s3a.multipart.purge.age", "86400")  # 24h en segundos
+        .config("spark.hadoop.fs.s3a.retry.interval", "500")  # ms
+        # ── Rendimiento ───────────────────────────────────────────────────
+        .config("spark.sql.shuffle.partitions", "8")
+        .config("spark.driver.memory",   "4g")
+        .config("spark.executor.memory", "4g")
+        .getOrCreate()
     )
-  )
-  features_with_route.show(6)
-  
-  #
-  # Use pysmark.ml.feature.Bucketizer to bucketize ArrDelay into on-time, slightly late, very late (0, 1, 2)
-  #
-  from pyspark.ml.feature import Bucketizer
-  
-  # Setup the Bucketizer
-  splits = [-float("inf"), -15.0, 0, 30.0, float("inf")]
-  arrival_bucketizer = Bucketizer(
-    splits=splits,
-    inputCol="ArrDelay",
-    outputCol="ArrDelayBucket"
-  )
-  
-  # Save the bucketizer
-  arrival_bucketizer_path = "{}/models/arrival_bucketizer_2.0.bin".format(base_path)
-  arrival_bucketizer.write().overwrite().save(arrival_bucketizer_path)
-  
-  # Apply the bucketizer
-  ml_bucketized_features = arrival_bucketizer.transform(features_with_route)
-  ml_bucketized_features.select("ArrDelay", "ArrDelayBucket").show()
-  
-  #
-  # Extract features tools in with pyspark.ml.feature
-  #
-  from pyspark.ml.feature import StringIndexer, VectorAssembler
-  
-  # Turn category fields into indexes
-  for column in ["Carrier", "Origin", "Dest", "Route"]:
-    string_indexer = StringIndexer(
-      inputCol=column,
-      outputCol=column + "_index"
-    )
+
+
+def load_from_lakehouse(spark):
+    """Lee datos de vuelos desde la tabla Iceberg en MinIO."""
+    print(f"\n📖 Leyendo datos desde Lakehouse: {FLIGHTS_TABLE}")
+    try:
+        count = spark.sql(
+            f"SELECT COUNT(*) as n FROM {FLIGHTS_TABLE}"
+        ).collect()[0]["n"]
+        print(f"   ✅ {count:,} registros disponibles")
+    except Exception as e:
+        print(f"\n❌ Error al acceder a {FLIGHTS_TABLE}: {e}")
+        print("   Ejecuta primero: bash run_lakehouse.sh setup")
+        sys.exit(1)
+    return spark.sql(f"SELECT * FROM {FLIGHTS_TABLE}")
+
+
+def prepare_features(df):
+    """Crea la columna label y selecciona features."""
+    from pyspark.sql.functions import hour, minute, unix_timestamp, to_timestamp
     
-    string_indexer_model = string_indexer.fit(ml_bucketized_features)
-    ml_bucketized_features = string_indexer_model.transform(ml_bucketized_features)
+    print("\n🔧 Preparando features...")
+
+    # Convertir CRSDepTime y CRSArrTime de ISO timestamp a hora (0-1440 minutos)
+    if "CRSDepTime" in df.columns:
+        try:
+            df = df.withColumn("CRSDepTime_ts", to_timestamp("CRSDepTime"))
+            df = df.withColumn("CRSDepTime", hour("CRSDepTime_ts") * 60 + minute("CRSDepTime_ts"))
+            df = df.drop("CRSDepTime_ts")
+        except:
+            pass  # Si ya es numérico, ignorar
     
-    # Drop the original column
-    ml_bucketized_features = ml_bucketized_features.drop(column)
-    
-    # Save the pipeline model
-    string_indexer_output_path = "{}/models/string_indexer_model_{}.bin".format(
-      base_path,
-      column
-    )
-    string_indexer_model.write().overwrite().save(string_indexer_output_path)
-  
-  # Combine continuous, numeric fields with indexes of nominal ones
-  # ...into one feature vector
-  numeric_columns = [
-    "DepDelay", "Distance",
-    "DayOfMonth", "DayOfWeek",
-    "DayOfYear"]
-  index_columns = ["Carrier_index", "Origin_index",
-                   "Dest_index", "Route_index"]
-  vector_assembler = VectorAssembler(
-    inputCols=numeric_columns + index_columns,
-    outputCol="Features_vec"
-  )
-  final_vectorized_features = vector_assembler.transform(ml_bucketized_features)
-  
-  # Save the numeric vector assembler
-  vector_assembler_path = "{}/models/numeric_vector_assembler.bin".format(base_path)
-  vector_assembler.write().overwrite().save(vector_assembler_path)
-  
-  # Drop the index columns
-  for column in index_columns:
-    final_vectorized_features = final_vectorized_features.drop(column)
-  
-  # Inspect the finalized features
-  final_vectorized_features.show()
-  
-  # Instantiate and fit random forest classifier on all the data
-  from pyspark.ml.classification import RandomForestClassifier
-  rfc = RandomForestClassifier(
-    featuresCol="Features_vec",
-    labelCol="ArrDelayBucket",
-    predictionCol="Prediction",
-    maxBins=4657,
-    maxMemoryInMB=1024
-  )
-  model = rfc.fit(final_vectorized_features)
-  
-  # Save the new model over the old one
-  model_output_path = "{}/models/spark_random_forest_classifier.flight_delays.5.0.bin".format(
-    base_path
-  )
-  model.write().overwrite().save(model_output_path)
-  
-  # Evaluate model using test data
-  predictions = model.transform(final_vectorized_features)
-  
-  from pyspark.ml.evaluation import MulticlassClassificationEvaluator
-  evaluator = MulticlassClassificationEvaluator(
-    predictionCol="Prediction",
-    labelCol="ArrDelayBucket",
-    metricName="accuracy"
-  )
-  accuracy = evaluator.evaluate(predictions)
-  print("Accuracy = {}".format(accuracy))
-  
-  # Check the distribution of predictions
-  predictions.groupBy("Prediction").count().show()
-  
-  # Check a sample
-  predictions.sample(False, 0.001, 18).orderBy("CRSDepTime").show(6)
+    if "CRSArrTime" in df.columns:
+        try:
+            df = df.withColumn("CRSArrTime_ts", to_timestamp("CRSArrTime"))
+            df = df.withColumn("CRSArrTime", hour("CRSArrTime_ts") * 60 + minute("CRSArrTime_ts"))
+            df = df.drop("CRSArrTime_ts")
+        except:
+            pass  # Si ya es numérico, ignorar
+
+    if "ArrDelay" in df.columns:
+        df = df.withColumn("label", when(col("ArrDelay") > 15, 1.0).otherwise(0.0))
+    elif "DepDelay" in df.columns:
+        df = df.withColumn("label", when(col("DepDelay") > 15, 1.0).otherwise(0.0))
+    else:
+        raise ValueError("No se encontró columna ArrDelay ni DepDelay")
+
+    df = df.dropna(subset=["label"])
+
+    cat_cols = [c for c in ["UniqueCarrier", "Origin", "Dest"] if c in df.columns]
+    num_cols = [c for c in ["DayOfWeek", "DayofMonth", "Month",
+                              "Distance", "DepDelay"]
+                if c in df.columns]
+
+    for c in num_cols:
+        df = df.fillna({c: 0})
+
+    print(f"   Categóricas : {cat_cols}")
+    print(f"   Numéricas   : {num_cols}")
+    return df, cat_cols, num_cols
+
+
+def build_pipeline(cat_cols, num_cols):
+    stages = []
+
+    # StringIndexer
+    idx_cols = []
+    for c in cat_cols:
+        stages.append(StringIndexer(inputCol=c, outputCol=f"{c}_idx",
+                                    handleInvalid="keep"))
+        idx_cols.append(f"{c}_idx")
+
+    # OneHotEncoder
+    enc_cols = []
+    if idx_cols:
+        stages.append(OneHotEncoder(
+            inputCols=idx_cols,
+            outputCols=[f"{c}_enc" for c in idx_cols]
+        ))
+        enc_cols = [f"{c}_enc" for c in idx_cols]
+
+    # VectorAssembler
+    stages.append(VectorAssembler(
+        inputCols=num_cols + enc_cols,
+        outputCol="features",
+        handleInvalid="keep"
+    ))
+
+    # RandomForest
+    stages.append(RandomForestClassifier(
+        featuresCol="features",
+        labelCol="label",
+        numTrees=20,
+        maxDepth=10,
+        seed=42
+    ))
+
+    return Pipeline(stages=stages)
+
+
+def save_model(model):
+    """Guarda el modelo en MinIO (Punto 4) y localmente (compatibilidad .scala)."""
+
+    # 1. MinIO — Lakehouse
+    print(f"\n💾 Guardando modelo en MinIO : {MODEL_S3_PATH}")
+    try:
+        model.write().overwrite().save(MODEL_S3_PATH)
+        print("   ✅ Guardado en MinIO")
+    except Exception as e:
+        print(f"   ⚠️  Error MinIO: {e}")
+
+    # 2. Local — para que MakePrediction.scala lo encuentre sin cambios
+    print(f"\n💾 Guardando modelo local   : {MODEL_LOCAL_PATH}")
+    os.makedirs(os.path.dirname(MODEL_LOCAL_PATH), exist_ok=True)
+    try:
+        model.write().overwrite().save(MODEL_LOCAL_PATH)
+        print("   ✅ Guardado localmente")
+    except Exception as e:
+        print(f"   ⚠️  Error local: {e}")
+
+
+def main():
+    print("=" * 65)
+    print("  Puntos 1+4 — Entrenamiento desde Lakehouse (Iceberg + MinIO)")
+    print("=" * 65)
+
+    spark = create_spark_session()
+    spark.sparkContext.setLogLevel("WARN")
+    print(f"\n✅ SparkSession OK (Spark {spark.version})")
+
+    df = load_from_lakehouse(spark)
+    df, cat_cols, num_cols = prepare_features(df)
+
+    print("\n✂️  Split 80/20...")
+    train_df, test_df = df.randomSplit([0.8, 0.2], seed=42)
+    print(f"   Train: {train_df.count():,} | Test: {test_df.count():,}")
+
+    print("\n🏋️  Entrenando RandomForest...")
+    model = build_pipeline(cat_cols, num_cols).fit(train_df)
+    print("   ✅ Completado")
+
+    print("\n📊 Evaluando en test set...")
+    preds = model.transform(test_df)
+    auc = BinaryClassificationEvaluator(
+        labelCol="label", rawPredictionCol="rawPrediction",
+        metricName="areaUnderROC"
+    ).evaluate(preds)
+    acc = MulticlassClassificationEvaluator(
+        labelCol="label", predictionCol="prediction",
+        metricName="accuracy"
+    ).evaluate(preds)
+    print(f"   AUC: {auc:.4f} | Accuracy: {acc:.4f}")
+
+    save_model(model)
+
+    uri = os.environ.get("MLFLOW_TRACKING_URI")
+    if uri:
+        try:
+            import mlflow
+
+            mlflow.set_tracking_uri(uri)
+            with mlflow.start_run(run_name="spark_rf_flights"):
+                mlflow.log_metric("auc", float(auc))
+                mlflow.log_metric("accuracy", float(acc))
+                mlflow.log_param("spark_version", spark.version)
+                mlflow.log_param("flights_table", FLIGHTS_TABLE)
+            print(f"\n📈 Métricas registradas en MLflow ({uri})")
+        except Exception as e:
+            print(f"\n⚠️  MLflow opcional no disponible: {e}")
+
+    print("\n" + "=" * 65)
+    print("  ✅ Puntos 1+4 completados")
+    print(f"     Modelo MinIO  : {MODEL_S3_PATH}")
+    print(f"     Modelo local  : {MODEL_LOCAL_PATH}")
+    print(f"     AUC: {auc:.4f} | Accuracy: {acc:.4f}")
+    print("=" * 65)
+
+    spark.stop()
+
 
 if __name__ == "__main__":
-  main(sys.argv[1])
+    main()

@@ -1,0 +1,760 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bigdata
+
+---
+# ──────────────────────────────────────────────
+# 1. CONFIGURACIONES (Scripts de Inicio)
+# ──────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-init-cql
+  namespace: bigdata
+data:
+  init_cassandra.cql: |
+    CREATE KEYSPACE IF NOT EXISTS agile_data_science
+      WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+    USE agile_data_science;
+    CREATE TABLE IF NOT EXISTS origin_dest_distances (
+      origin TEXT,
+      dest TEXT,
+      distance DOUBLE,
+      PRIMARY KEY (origin, dest)
+    );
+    CREATE TABLE IF NOT EXISTS flight_delay_ml_response (
+      uuid TEXT PRIMARY KEY,
+      origin TEXT,
+      dest TEXT,
+      carrier TEXT,
+      flightdate TEXT,
+      depdelay DOUBLE,
+      prediction DOUBLE,
+      timestamp TEXT
+    );
+
+---
+# ──────────────────────────────────────────────
+# 2. INFRAESTRUCTURA (DBs y Kafka)
+# ──────────────────────────────────────────────
+
+# MONGODB
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mongodb
+  template:
+    metadata:
+      labels:
+        app: mongodb
+    spec:
+      containers:
+        - name: mongodb
+          image: mongo:7.0.17
+          ports:
+            - containerPort: 27017
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb
+  namespace: bigdata
+spec:
+  selector:
+    app: mongodb
+  ports:
+    - port: 27017
+
+---
+# CASSANDRA
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cassandra
+  namespace: bigdata
+spec:
+  replicas: 1
+  # RollingUpdate con replicas=1 hace surge a 2 pods; un segundo Cassandra vacío no suele pasar readiness ni debe compartir el mismo cluster así.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cassandra
+  template:
+    metadata:
+      labels:
+        app: cassandra
+    spec:
+      containers:
+        - name: cassandra
+          image: cassandra:4.1.4
+          ports:
+            - containerPort: 9042
+          env:
+            - name: CASSANDRA_CLUSTER_NAME
+              value: "AgileDataScience"
+            - name: MAX_HEAP_SIZE
+              value: "512M"
+            - name: HEAP_NEWSIZE
+              value: "128M"
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - nodetool status | grep -E "^UN"
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 30
+            failureThreshold: 12
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra
+  namespace: bigdata
+spec:
+  selector:
+    app: cassandra
+  ports:
+    - port: 9042
+      name: cql
+
+---
+# KAFKA
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      containers:
+        - name: kafka
+          image: apache/kafka:3.9.0
+          ports:
+            - containerPort: 9092
+          env:
+            - name: KAFKA_CFG_NODE_ID
+              value: "1"
+            - name: KAFKA_CFG_PROCESS_ROLES
+              value: "broker,controller"
+            - name: KAFKA_CFG_LISTENERS
+              value: "PLAINTEXT://:9092,CONTROLLER://:9093"
+            - name: KAFKA_CFG_ADVERTISED_LISTENERS
+              value: "PLAINTEXT://kafka:9092"
+            - name: KAFKA_CFG_CONTROLLER_QUORUM_VOTERS
+              value: "1@localhost:9093"
+            - name: KAFKA_CFG_CONTROLLER_LISTENER_NAMES
+              value: "CONTROLLER"
+            - name: KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP
+              value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+            - name: KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "1"
+            - name: ALLOW_PLAINTEXT_LISTENER
+              value: "yes"
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: bigdata
+spec:
+  selector:
+    app: kafka
+  ports:
+    - port: 9092
+      name: broker
+
+---
+# ──────────────────────────────────────────────
+# 3. DATA LAKEHOUSE (MINIO)
+# ──────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:latest
+          args: ["server", "/data", "--console-address", ":9001"]
+          env:
+            # Misma pareja que docker-compose para Iceberg/S3A y mc init
+            - name: MINIO_ROOT_USER
+              value: "minioadmin"
+            - name: MINIO_ROOT_PASSWORD
+              value: "minioadmin123"
+          readinessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          volumeMounts:
+            - name: minio-data
+              mountPath: /data
+      volumes:
+        - name: minio-data
+          emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: bigdata
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+      name: api
+    - port: 9001
+      name: console
+
+---
+# Bucket lakehouse en MinIO (idempotente). Ejecutar tras MinIO Ready.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-init
+  namespace: bigdata
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 8
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-minio
+          image: curlimages/curl:8.5.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until curl -sf http://minio:9000/minio/health/live; do
+                echo "Esperando MinIO..."; sleep 3
+              done
+              echo "MinIO listo."
+      containers:
+        - name: mc
+          image: minio/mc:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              mc alias set local http://minio:9000 minioadmin minioadmin123
+              mc mb -p local/lakehouse || true
+              mc ls local/lakehouse
+
+---
+# Topics Kafka usados por Flask / Spark Streaming
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topics-init
+  namespace: bigdata
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-kafka
+          image: apache/kafka:3.9.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 >/dev/null 2>&1; do
+                echo "Esperando Kafka..."; sleep 5
+              done
+              echo "Kafka listo."
+      containers:
+        - name: topics
+          image: apache/kafka:3.9.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              /opt/kafka/bin/kafka-topics.sh --create --topic flight-delay-ml-request \
+                --bootstrap-server kafka:9092 --if-not-exists --partitions 1 --replication-factor 1
+              /opt/kafka/bin/kafka-topics.sh --create --topic flight-delay-ml-response \
+                --bootstrap-server kafka:9092 --if-not-exists --partitions 1 --replication-factor 1
+              /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka:9092
+
+---
+# Imagen: construir y subir a tu registry, p. ej.
+#   docker build -f lakehouse.Dockerfile -t gcr.io/practica-creativa-494708/lakehouse:latest .
+#   docker push gcr.io/practica-creativa-494708/lakehouse:latest
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lakehouse-setup
+  namespace: bigdata
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-minio-bucket
+          image: minio/mc:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              mc alias set local http://minio:9000 minioadmin minioadmin123
+              echo "Esperando bucket lakehouse..."
+              for i in $(seq 1 60); do
+                if mc ls local/lakehouse >/dev/null 2>&1; then echo "Bucket OK"; exit 0; fi
+                sleep 5
+              done
+              exit 1
+      containers:
+        - name: lakehouse-setup
+          image: gcr.io/practica-creativa-494708/lakehouse:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PROJECT_HOME
+              value: "/app/project"
+            - name: MINIO_ENDPOINT
+              value: "http://minio:9000"
+            - name: MINIO_ACCESS
+              value: "minioadmin"
+            - name: MINIO_SECRET
+              value: "minioadmin123"
+          command: ["spark-submit"]
+          args:
+            - --master
+            - local[*]
+            - --packages
+            - "org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262"
+            - --conf
+            - "spark.hadoop.fs.s3a.endpoint=http://minio:9000"
+            - --conf
+            - "spark.hadoop.fs.s3a.access.key=minioadmin"
+            - --conf
+            - "spark.hadoop.fs.s3a.secret.key=minioadmin123"
+            - --conf
+            - "spark.hadoop.fs.s3a.path.style.access=true"
+            - --conf
+            - "fs.s3a.endpoint=http://minio:9000"
+            - --conf
+            - "fs.s3a.access.key=minioadmin"
+            - --conf
+            - "fs.s3a.secret.key=minioadmin123"
+            - --conf
+            - "fs.s3a.path.style.access=true"
+            - /app/project/resources/setup_lakehouse.py
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lakehouse-train
+  namespace: bigdata
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-iceberg-metadata
+          image: minio/mc:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              mc alias set local http://minio:9000 minioadmin minioadmin123
+              echo "Esperando metadata Iceberg (lakehouse-setup)..."
+              for i in $(seq 1 90); do
+                if mc ls local/lakehouse/flights/metadata/ 2>/dev/null | grep -q .; then
+                  echo "Iceberg metadata presente."; exit 0
+                fi
+                sleep 10
+              done
+              echo "Timeout: ejecuta lakehouse-setup primero"; exit 1
+      containers:
+        - name: lakehouse-train
+          image: gcr.io/practica-creativa-494708/lakehouse:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PROJECT_HOME
+              value: "/app/project"
+            - name: MINIO_ENDPOINT
+              value: "http://minio:9000"
+            - name: MINIO_ACCESS
+              value: "minioadmin"
+            - name: MINIO_SECRET
+              value: "minioadmin123"
+          command:
+            - /bin/bash
+            - /app/project/resources/airflow_train_entrypoint.sh
+
+---
+# ──────────────────────────────────────────────
+# 4. SPARK CLUSTER (4.1.1)
+# ──────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-master
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spark-master
+  template:
+    metadata:
+      labels:
+        app: spark-master
+    spec:
+      containers:
+        - name: spark-master
+          image: apache/spark:4.1.1
+          command: ["/bin/bash", "-c", "/opt/spark/sbin/start-master.sh && tail -f /dev/null"]
+          ports:
+            - containerPort: 7077
+            - containerPort: 8080
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spark-master
+  namespace: bigdata
+spec:
+  selector:
+    app: spark-master
+  ports:
+    - port: 7077
+      name: cluster
+    - port: 8080
+      name: webui
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-worker-1
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spark-worker
+  template:
+    metadata:
+      labels:
+        app: spark-worker
+    spec:
+      containers:
+        - name: spark-worker
+          image: apache/spark:4.1.1
+          command: ["/bin/bash", "-c", "/opt/spark/sbin/start-worker.sh spark://spark-master:7077 && tail -f /dev/null"]
+
+---
+# ──────────────────────────────────────────────
+# 5. APLICACIONES
+# ──────────────────────────────────────────────
+# FLASK APP
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flask-app
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: flask-app
+  template:
+    metadata:
+      labels:
+        app: flask-app
+    spec:
+      initContainers:
+        - name: wait-for-kafka
+          image: apache/kafka:3.9.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null 2>&1; do
+                echo "Kafka not ready, retrying in 5s..."
+                sleep 5
+              done
+              echo "Kafka ready!"
+      containers:
+        - name: flask-app
+          image: gcr.io/practica-creativa-494708/flask-app:latest
+          command:
+            - /bin/bash
+            - -c
+            - |
+              sed -i 's/KafkaProducer(bootstrap_servers=\[KAFKA_BROKER\])/KafkaProducer(bootstrap_servers=[KAFKA_BROKER], api_version=(3,9,0))/g' /app/predict_flask.py
+              sed -i 's/KafkaConsumer(/KafkaConsumer(/g' /app/predict_flask.py
+              sed -i 's/bootstrap_servers=\[KAFKA_BROKER\],$/bootstrap_servers=[KAFKA_BROKER], api_version=(3,9,0),/g' /app/predict_flask.py
+              python /app/predict_flask.py
+          env:
+            - name: KAFKA_BROKER
+              value: "kafka:9092"
+            - name: KAFKA_HOST
+              value: "kafka:9092"
+            - name: MONGO_URI
+              value: "mongodb://mongodb:27017/"
+            - name: CASSANDRA_HOST
+              value: "cassandra"
+            - name: PROJECT_HOME
+              value: "/app"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flask-app
+  namespace: bigdata
+spec:
+  type: LoadBalancer
+  selector:
+    app: flask-app
+  ports:
+    - port: 80
+      targetPort: 5001
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-streaming
+  namespace: bigdata
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spark-streaming
+  template:
+    metadata:
+      labels:
+        app: spark-streaming
+    spec:
+      initContainers:
+        - name: wait-for-kafka
+          image: apache/kafka:3.9.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null 2>&1; do
+                echo "Kafka not ready, retrying in 5s..."
+                sleep 5
+              done
+              echo "Kafka ready!"
+        # El volumen emptyDir en /app/project/models tapa el modelo embebido en la imagen.
+        # Sin este paso, si MinIO aún no tiene el artefacto, el directorio queda vacío → CrashLoop (PATH_NOT_FOUND .../metadata).
+        - name: seed-models-from-image
+          image: gcr.io/practica-creativa-494708/spark-streaming:latest
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -e
+              mkdir -p /mnt/models
+              EMB=/app/project/models/spark_random_forest_classifier_new
+              if [ -d "${EMB}/metadata" ]; then
+                echo "Sembrando modelo desde la imagen spark-streaming → volumen..."
+                cp -a "${EMB}" /mnt/models/
+              else
+                echo "ERROR: la imagen no contiene ${EMB}/metadata; reconstruye spark-streaming con COPY models/"
+                exit 1
+              fi
+          volumeMounts:
+            - name: models-workdir
+              mountPath: /mnt/models
+        - name: sync-models-from-minio
+          image: minio/mc:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              mc alias set lake http://minio:9000 minioadmin minioadmin123
+              mkdir -p /mnt/models
+              SRC=lake/lakehouse/models/spark_random_forest_classifier_new
+              if mc ls "${SRC}/" 2>/dev/null | grep -q .; then
+                echo "Sobrescribiendo modelo con copia desde MinIO..."
+                rm -rf /mnt/models/spark_random_forest_classifier_new
+                mc cp --recursive "${SRC}" /mnt/models/
+              else
+                echo "No hay modelo en MinIO; se mantiene el sembrado desde la imagen."
+              fi
+          volumeMounts:
+            - name: models-workdir
+              mountPath: /mnt/models
+      containers:
+        - name: spark-streaming
+          image: gcr.io/practica-creativa-494708/spark-streaming:latest
+          command:
+            - /opt/spark/bin/spark-submit
+          args:
+            - --deploy-mode
+            - client
+            - --packages
+            - "org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1,com.datastax.spark:spark-cassandra-connector_2.13:3.5.1,org.mongodb.spark:mongo-spark-connector_2.13:10.4.1"
+            - --conf
+            - "spark.cassandra.connection.host=cassandra"
+            - --conf
+            - "spark.cassandra.connection.port=9042"
+            - --class
+            - es.upm.dit.ging.predictor.MakePrediction
+            - /app/project/flight_prediction.jar
+          env:
+            - name: KAFKA_BROKER
+              value: "kafka:9092"
+            - name: MONGO_URI
+              value: "mongodb://mongodb:27017"
+            - name: PROJECT_HOME
+              value: "/app/project"
+            - name: MINIO_ENDPOINT
+              value: "http://minio:9000"
+            - name: MINIO_ACCESS
+              value: "minioadmin"
+            - name: MINIO_SECRET
+              value: "minioadmin123"
+          volumeMounts:
+            - name: models-workdir
+              mountPath: /app/project/models
+      volumes:
+        - name: models-workdir
+          emptyDir: {}
+---
+# ──────────────────────────────────────────────
+# 6. JOBS DE CARGA
+# ──────────────────────────────────────────────
+
+# before running cqlsh. Removed -u/-p flags (auth not enabled by default).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cassandra-init
+  namespace: bigdata
+spec:
+  backoffLimit: 5
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-for-kafka
+          image: apache/kafka:3.9.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Waiting for Kafka broker to be fully ready..."
+              until /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null 2>&1; do
+                echo "Kafka not ready yet, retrying in 5s..."
+                sleep 5
+              done
+              echo "Kafka is ready!"
+      containers:
+        - name: cassandra-init
+          image: cassandra:4.1.4
+          command:
+            - cqlsh
+            - cassandra
+            - "9042"
+            - -f
+            - /scripts/init_cassandra.cql
+          volumeMounts:
+            - name: cql-script
+              mountPath: /scripts
+      volumes:
+        - name: cql-script
+          configMap:
+            name: cassandra-init-cql
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: distances-loader
+  namespace: bigdata
+spec:
+  backoffLimit: 5
+  template:
+    spec:
+      restartPolicy: OnFailure
+      initContainers:
+        - name: wait-for-cassandra
+          image: cassandra:4.1.4
+          command:
+            - /bin/bash
+            - -c
+            - |
+              echo "Waiting for Cassandra to be ready..."
+              until cqlsh cassandra 9042 -e "describe keyspaces" > /dev/null 2>&1; do
+                echo "Cassandra not ready yet, retrying in 10s..."
+                sleep 10
+              done
+              echo "Cassandra is ready!"
+      containers:
+        - name: loader
+          image: python:3.10-slim
+          command:
+            - /bin/bash
+            - -c
+            - |
+              pip install cassandra-driver -q &&
+              python /app/load_distances_to_cassandra.py --host cassandra --port 9042 --file /app/data/origin_dest_distances.jsonl
+          volumeMounts:
+            - name: script-vol
+              mountPath: /app/load_distances_to_cassandra.py
+              subPath: load_distances_to_cassandra.py
+            - name: data-vol
+              mountPath: /app/data/origin_dest_distances.jsonl
+              subPath: origin_dest_distances.jsonl
+      volumes:
+        - name: script-vol
+          configMap:
+            name: distances-script
+        - name: data-vol
+          configMap:
+            name: distances-data

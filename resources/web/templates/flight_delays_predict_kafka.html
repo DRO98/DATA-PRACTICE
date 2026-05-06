@@ -1,14 +1,9 @@
 {% extends "layout.html" %}
 {% block body %}
-  <!-- Navigation guide -->
   / <a href="/flights/delays/predict_kafka">Flight Delay Prediction with Kafka</a>
-
   <p class="lead" style="margin: 10px; margin-left: 0px;">
-    <!-- Airline Name and website-->
-    Predicting Flight Delays with Kafka
+    Predicting Flight Delays with Kafka + WebSockets
   </p>
-
-  <!-- Generate form from search_config and request args -->
   <form id="flight_delay_classification" action="/flights/delays/predict/classify_realtime" method="post">
     {% for item in form_config %}
       {% if 'label' in item %}
@@ -16,7 +11,7 @@
       {% else %}
         <label for="{{item['field']}}">{{item['field']}}</label>
       {% endif %}
-        <input name="{{item['field']}}" style="width: 36px; margin-right: 10px;" 
+        <input name="{{item['field']}}" style="width: 36px; margin-right: 10px;"
         {% if 'value' in item %}
           value="{{item['value']}}"
         {% endif %}
@@ -24,11 +19,98 @@
     {% endfor %}
     <button type="submit" class="btn btn-xs btn-default" style="height: 25px">Submit</button>
   </form>
-
   <div style="margin-top: 10px;">
       <p>Delay: <span id="result" style="display: inline-block;"></span></p>
   </div>
 
-  <!-- Load our form processing javascript -->
-  <script src="/static/flight_delay_predict_polling.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.min.js"></script>
+  <script>
+    var currentUUID = null;
+    var pollTimer = null;
+    var socket = io();
+
+    socket.on('connect', function() {
+      console.log('WebSocket conectado');
+    });
+
+    socket.on('prediction_result', function(data) {
+      console.log('Prediccion recibida:', data);
+      if (currentUUID && data.UUID === currentUUID) {
+        stopPoll();
+        renderPage(data);
+      }
+    });
+
+    function stopPoll() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function startPoll(uuid) {
+      stopPoll();
+      var attempts = 0;
+      var maxAttempts = 120;
+      pollTimer = setInterval(function() {
+        attempts++;
+        if (attempts > maxAttempts) {
+          stopPoll();
+          $("#result").empty().append("Timeout esperando predicción (revisa Spark streaming y Kafka).");
+          return;
+        }
+        $.getJSON("/flights/delays/predict/classify_realtime/response/" + uuid)
+          .done(function(resp) {
+            if (resp.status === "OK" && resp.prediction) {
+              stopPoll();
+              renderPageFromApi(resp);
+            }
+          });
+      }, 500);
+    }
+
+    $("#flight_delay_classification").submit(function(event) {
+      event.preventDefault();
+      var url = $(this).attr("action");
+      var posting = $.post(url, $("#flight_delay_classification").serialize());
+      posting.done(function(data) {
+        var response = JSON.parse(data);
+        if (response.status == "OK") {
+          currentUUID = response.id;
+          $("#result").empty().append("Processing...");
+          startPoll(currentUUID);
+        }
+      });
+    });
+
+    function extractPredictionClass(raw) {
+      if (!raw) return undefined;
+      var p = raw.prediction !== undefined ? raw.prediction : raw.Prediction;
+      if (p !== undefined && typeof p === "object" && p.prediction !== undefined)
+        p = p.prediction;
+      return p;
+    }
+
+    function renderPage(response) {
+      var pred = extractPredictionClass(response);
+      var displayMessage;
+      if (pred == 0)      displayMessage = "Early (15+ Minutes Early)";
+      else if (pred == 1) displayMessage = "Slightly Early (0-15 Minutes Early)";
+      else if (pred == 2) displayMessage = "Slightly Late (0-30 Minute Delay)";
+      else if (pred == 3) displayMessage = "Very Late (30+ Minutes Late)";
+      else                displayMessage = "Prediction: " + pred;
+      $("#result").empty().append(displayMessage);
+    }
+
+    function renderPageFromApi(apiResp) {
+      var pred = extractPredictionClass(apiResp.prediction || apiResp);
+      var displayMessage;
+      if (pred == 0)      displayMessage = "Early (15+ Minutes Early)";
+      else if (pred == 1) displayMessage = "Slightly Early (0-15 Minutes Early)";
+      else if (pred == 2) displayMessage = "Slightly Late (0-30 Minute Delay)";
+      else if (pred == 3) displayMessage = "Very Late (30+ Minutes Late)";
+      else                displayMessage = "Prediction: " + pred;
+      $("#result").empty().append(displayMessage);
+    }
+  </script>
 {% endblock %}

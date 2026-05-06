@@ -1,0 +1,133 @@
+name: practica_airflow
+
+# Stack Airflow + MLflow (Punto Airflow/MLflow).
+#
+# Permisos Docker: el scheduler usa DockerOperator. En Linux suele hacer falta
+#   sudo usermod -aG docker $USER && newgrp docker
+# o ajustar el socket (solo desarrollo): sudo chmod 666 /var/run/docker.sock
+#
+# Uso:
+#   1. En la raíz del repo: docker compose build lakehouse-train
+#   2. Levanta el stack principal (MinIO, Kafka, Spark...): docker compose up -d
+#   3. docker compose -f docker-compose.airflow.yml up -d
+#
+# UI Airflow: http://localhost:8088  (admin / admin)
+# UI MLflow:  http://localhost:5002
+#
+# Activa el DAG `lakehouse_train_mlflow` y ejecútalo manualmente (Trigger DAG).
+
+services:
+  postgres-airflow:
+    image: postgres:15-alpine
+    container_name: postgres-airflow
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      retries: 10
+    networks:
+      - airflow_internal
+
+  mlflow:
+    image: python:3.10-slim-bookworm
+    container_name: mlflow
+    command:
+      - /bin/bash
+      - -c
+      - |
+        pip install --no-cache-dir mlflow==2.11.3 &&
+        exec mlflow server --host 0.0.0.0 --port 5000 \
+          --backend-store-uri sqlite:///ml/mlflow.db \
+          --default-artifact-root /ml/artifacts
+    volumes:
+      - mlflow_data:/ml
+    ports:
+      - "5002:5000"
+    networks:
+      - airflow_internal
+      - bigdata_net
+
+  airflow-init:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        airflow db migrate
+        airflow users create \
+          --username admin --password admin \
+          --firstname Admin --lastname User \
+          --role Admin \
+          --email admin@example.org || true
+    environment: &airflow-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+    networks:
+      - airflow_internal
+
+  airflow-webserver:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-webserver
+    command: webserver
+    environment:
+      <<: *airflow-env
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8088:8080"
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow_internal
+      - bigdata_net
+
+  airflow-scheduler:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-scheduler
+    command: scheduler
+    environment:
+      <<: *airflow-env
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow_internal
+      - bigdata_net
+
+networks:
+  airflow_internal:
+    driver: bridge
+  bigdata_net:
+    external: true
+    name: practica_bigdata_net
+
+volumes:
+  postgres_airflow_data:
+  mlflow_data:
