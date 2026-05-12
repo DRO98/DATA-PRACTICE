@@ -142,11 +142,13 @@ services:
     depends_on:
       minio-init:
         condition: service_completed_successfully
+      spark-master:
+        condition: service_started
     networks:
       - bigdata_net
     command: >
       spark-submit
-      --master local[*]
+      --master spark://spark-master:7077
       --packages "org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262"
       --conf "spark.hadoop.fs.s3a.endpoint=http://minio:9000"
       --conf "spark.hadoop.fs.s3a.access.key=minioadmin"
@@ -173,21 +175,26 @@ services:
     depends_on:
       lakehouse-setup:
         condition: service_completed_successfully
+      spark-master:
+        condition: service_started
     networks:
       - bigdata_net
     command: >
+      bash -c "
+      chmod -R 777 /app/project/models &&
       spark-submit
-      --master local[*]
-      --packages "org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262"
-      --conf "spark.hadoop.fs.s3a.endpoint=http://minio:9000"
-      --conf "spark.hadoop.fs.s3a.access.key=minioadmin"
-      --conf "spark.hadoop.fs.s3a.secret.key=minioadmin123"
-      --conf "spark.hadoop.fs.s3a.path.style.access=true"
-      --conf "fs.s3a.endpoint=http://minio:9000"
-      --conf "fs.s3a.access.key=minioadmin"
-      --conf "fs.s3a.secret.key=minioadmin123"
-      --conf "fs.s3a.path.style.access=true"
+      --master spark://spark-master:7077
+      --packages 'org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262'
+      --conf 'spark.hadoop.fs.s3a.endpoint=http://minio:9000'
+      --conf 'spark.hadoop.fs.s3a.access.key=minioadmin'
+      --conf 'spark.hadoop.fs.s3a.secret.key=minioadmin123'
+      --conf 'spark.hadoop.fs.s3a.path.style.access=true'
+      --conf 'fs.s3a.endpoint=http://minio:9000'
+      --conf 'fs.s3a.access.key=minioadmin'
+      --conf 'fs.s3a.secret.key=minioadmin123'
+      --conf 'fs.s3a.path.style.access=true'
       /app/project/resources/train_spark_mllib_model.py
+      "
 
   flask-app:
     build:
@@ -222,12 +229,12 @@ services:
     image: apache/spark:4.1.1
     container_name: spark-master
     environment:
-      - SPARK_LOCAL_IP=0.0.0.0
+      - SPARK_LOCAL_IP=spark-master
     ports:
       - "7077:7077"
       - "8081:8080"
     command: >
-      /opt/spark/sbin/start-master.sh
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master -h 0.0.0.0
     networks:
       - bigdata_net
 
@@ -235,11 +242,15 @@ services:
     image: apache/spark:4.1.1
     container_name: spark-worker-1
     environment:
-      - SPARK_LOCAL_IP=0.0.0.0
+      - SPARK_LOCAL_IP=spark-worker-1
     depends_on:
       - spark-master
+    volumes:
+      - ./data:/app/project/data:ro
+      - ./models:/app/project/models
+    user: "0:0"
     command: >
-      /opt/spark/sbin/start-worker.sh spark://spark-master:7077
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     networks:
       - bigdata_net
 
@@ -247,11 +258,15 @@ services:
     image: apache/spark:4.1.1
     container_name: spark-worker-2
     environment:
-      - SPARK_LOCAL_IP=0.0.0.0
+      - SPARK_LOCAL_IP=spark-worker-2
     depends_on:
       - spark-master
+    volumes:
+      - ./data:/app/project/data:ro
+      - ./models:/app/project/models
+    user: "0:0"
     command: >
-      /opt/spark/sbin/start-worker.sh spark://spark-master:7077
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     networks:
       - bigdata_net
 
@@ -299,12 +314,14 @@ services:
         condition: service_completed_successfully
       distances-loader:
         condition: service_completed_successfully
+      spark-master:
+        condition: service_started
     networks:                                       
       - bigdata_net
     command: >
       spark-submit
       --class es.upm.dit.ging.predictor.MakePrediction
-      --master local[*]
+      --master spark://spark-master:7077
       --packages "org.mongodb.spark:mongo-spark-connector_2.13:10.4.1,org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1,org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262,com.datastax.spark:spark-cassandra-connector_2.13:3.5.0"     --conf "spark.hadoop.fs.s3a.endpoint=http://minio:9000"
       --conf "spark.hadoop.fs.s3a.access.key=minioadmin"
       --conf "spark.hadoop.fs.s3a.secret.key=minioadmin123"

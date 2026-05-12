@@ -25,42 +25,17 @@ def main(iso_date, base_path):
   # Load each and every model in the pipeline
   #
   
-  # Load the arrival delay bucketizer
-  from pyspark.ml.feature import Bucketizer
-  arrival_bucketizer_path = "{}/models/arrival_bucketizer_2.0.bin".format(base_path)
-  arrival_bucketizer = Bucketizer.load(arrival_bucketizer_path)
+  from pyspark.ml import PipelineModel
+  pipeline_model_path = "{}/models/spark_random_forest_classifier_new".format(base_path)
   
-  # Load all the string indexers into a dict
-  from pyspark.ml.feature import StringIndexerModel
-  
-  string_indexer_models = {}
-  for column in ["Carrier", "DayOfMonth", "DayOfWeek", "DayOfYear",
-                 "Origin", "Dest", "Route"]:
-    string_indexer_model_path = "{}/models/string_indexer_model_{}.bin".format(
-      base_path,
-      column
-    )
-    string_indexer_model = StringIndexerModel.load(string_indexer_model_path)
-    string_indexer_models[column] = string_indexer_model
-  
-  # Load the numeric vector assembler
-  from pyspark.ml.feature import VectorAssembler
-  vector_assembler_path = "{}/models/numeric_vector_assembler.bin".format(base_path)
-  vector_assembler = VectorAssembler.load(vector_assembler_path)
-    
-  # Load the classifier model
-  from pyspark.ml.classification import RandomForestClassifier, RandomForestClassificationModel
-  random_forest_model_path = "{}/models/spark_random_forest_classifier.flight_delays.5.0.bin".format(
-      base_path
-  )
-  rfc = RandomForestClassificationModel.load(
-    random_forest_model_path
-  )
-  
-  #
-  # Run the requests through the transformations from training
-  #
-  
+  # Load the unified pipeline model
+  try:
+      pipeline_model = PipelineModel.load(pipeline_model_path)
+  except Exception as e:
+      print("No se pudo cargar el PipelineModel. Asegúrate de ejecutar el entrenamiento primero.")
+      raise e
+
+  # Load the requests
   # Get today and tomorrow's dates as iso strings to scope query
   today_dt = iso8601.parse_date(iso_date)
   rounded_today = today_dt.date()
@@ -90,48 +65,28 @@ def main(iso_date, base_path):
   ])
   
   prediction_requests = spark.read.json(today_input_path, schema=schema)
+  
+  # Adaptar las columnas al pipeline entrenado (que espera UniqueCarrier y DayofMonth)
+  from pyspark.sql.functions import col
+  prediction_requests = prediction_requests.withColumn("UniqueCarrier", col("Carrier"))
+  prediction_requests = prediction_requests.withColumn("DayofMonth", col("DayOfMonth"))
+  # En el entrenamiento también se espera Month, de la fecha u on-the-fly.
+  from pyspark.sql.functions import month
+  prediction_requests = prediction_requests.withColumn("Month", month("FlightDate"))
+
   prediction_requests.show()
 
-  #
-  # Add a Route variable to replace FlightNum
-  #
+  # Make the prediction using the full pipeline
+  try:
+      predictions = pipeline_model.transform(prediction_requests)
+  except Exception as e:
+      print("Error aplicando el pipeline. Posiblemente faltan variables.")
+      raise e
   
-  from pyspark.sql.functions import lit, concat
-  prediction_requests_with_route = prediction_requests.withColumn(
-    'Route',
-    concat(
-      prediction_requests.Origin,
-      lit('-'),
-      prediction_requests.Dest
-    )
-  )
-  prediction_requests_with_route.show(6)
-  
-  # Index string fields with the corresponding indexer for that column
-  for column in ["Carrier", "DayOfMonth", "DayOfWeek", "DayOfYear",
-                 "Origin", "Dest", "Route"]:
-    string_indexer_model = string_indexer_models[column]
-    prediction_requests_with_route = string_indexer_model.transform(prediction_requests_with_route)
-      
-  # Vectorize numeric columns: DepDelay and Distance
-  final_vectorized_features = vector_assembler.transform(prediction_requests_with_route)
-  
-  # Drop the indexes for the nominal fields
-  index_columns = ["Carrier_index", "DayOfMonth_index","DayOfWeek_index",
-                   "DayOfYear_index", "Origin_index", "Origin_index",
-                   "Dest_index", "Route_index"]
-  for column in index_columns:
-    final_vectorized_features = final_vectorized_features.drop(column)
-
-  # Inspect the finalized features
-  final_vectorized_features.show()
-  
-  # Make the prediction
-  predictions = rfc.transform(final_vectorized_features)
-  
-  # Drop the features vector and prediction metadata to give the original fields
-  predictions = predictions.drop("Features_vec")
-  final_predictions = predictions.drop("indices").drop("values").drop("rawPrediction").drop("probability")
+  # Keep only original cols + prediction (drop internal ML columns)
+  cols_to_drop = [c for c in predictions.columns if c.endswith("_idx") or c.endswith("_enc")]
+  cols_to_drop.extend(["features", "rawPrediction", "probability"])
+  final_predictions = predictions.drop(*cols_to_drop)
   
   # Inspect the output
   final_predictions.show()

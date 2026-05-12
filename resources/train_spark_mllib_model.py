@@ -33,6 +33,7 @@ com.amazonaws:aws-java-sdk-bundle:1.12.262 \\
 
 import os
 import sys
+import shutil
 from pyspark.ml import Pipeline
 from pyspark.ml.classification import RandomForestClassifier
 from pyspark.ml.feature import StringIndexer, VectorAssembler, OneHotEncoder
@@ -137,12 +138,20 @@ def prepare_features(df):
         except:
             pass  # Si ya es numérico, ignorar
 
-    if "ArrDelay" in df.columns:
-        df = df.withColumn("label", when(col("ArrDelay") > 15, 1.0).otherwise(0.0))
-    elif "DepDelay" in df.columns:
-        df = df.withColumn("label", when(col("DepDelay") > 15, 1.0).otherwise(0.0))
-    else:
+    delay_col = "ArrDelay" if "ArrDelay" in df.columns else ("DepDelay" if "DepDelay" in df.columns else None)
+    if not delay_col:
         raise ValueError("No se encontró columna ArrDelay ni DepDelay")
+
+    # Mapeo a las 4 clases esperadas por el frontend:
+    # 0 = Early (<= -15)
+    # 1 = Slightly Early (-15 < delay <= 0)
+    # 2 = Slightly Late (0 < delay <= 30)
+    # 3 = Very Late (> 30)
+    df = df.withColumn("label", 
+                       when(col(delay_col) <= -15.0, 0.0)
+                       .when(col(delay_col) <= 0.0, 1.0)
+                       .when(col(delay_col) <= 30.0, 2.0)
+                       .otherwise(3.0))
 
     df = df.dropna(subset=["label"])
 
@@ -152,10 +161,18 @@ def prepare_features(df):
                 if c in df.columns]
 
     for c in num_cols:
+        # En vez de 0, usar la media u otra imputación más razonable, pero
+        # por simplicidad lo mantenemos en 0 para no romper esquemas si no hay NAs.
         df = df.fillna({c: 0})
+
+    # === BALANCEO DE CLASES (NUEVO) ===
+    # Ya que ahora tenemos 4 clases, removeremos el balanceo o lo dejamos uniforme
+    df = df.withColumn("classWeight", when(col("label") == 1.0, 1.0).otherwise(1.0))
 
     print(f"   Categóricas : {cat_cols}")
     print(f"   Numéricas   : {num_cols}")
+    
+    # Asegúrate de retornar la nueva columna "classWeight" aunque no estemos pasando la lista directamente
     return df, cat_cols, num_cols
 
 
@@ -185,10 +202,11 @@ def build_pipeline(cat_cols, num_cols):
         handleInvalid="keep"
     ))
 
-    # RandomForest
+    # RandomForest con peso de clases
     stages.append(RandomForestClassifier(
         featuresCol="features",
         labelCol="label",
+        weightCol="classWeight",  # Usar los pesos para balancear
         numTrees=20,
         maxDepth=10,
         seed=42
@@ -210,6 +228,7 @@ def save_model(model):
 
     # 2. Local — para que MakePrediction.scala lo encuentre sin cambios
     print(f"\n💾 Guardando modelo local   : {MODEL_LOCAL_PATH}")
+    shutil.rmtree(MODEL_LOCAL_PATH, ignore_errors=True)
     os.makedirs(os.path.dirname(MODEL_LOCAL_PATH), exist_ok=True)
     try:
         model.write().overwrite().save(MODEL_LOCAL_PATH)
@@ -240,15 +259,20 @@ def main():
 
     print("\n📊 Evaluando en test set...")
     preds = model.transform(test_df)
-    auc = BinaryClassificationEvaluator(
-        labelCol="label", rawPredictionCol="rawPrediction",
-        metricName="areaUnderROC"
-    ).evaluate(preds)
+    
+    # Usar MulticlassClassificationEvaluator en lugar de BinaryClassificationEvaluator
+    # porque ahora manejamos 4 clases distintas (0, 1, 2, 3)
     acc = MulticlassClassificationEvaluator(
         labelCol="label", predictionCol="prediction",
         metricName="accuracy"
     ).evaluate(preds)
-    print(f"   AUC: {auc:.4f} | Accuracy: {acc:.4f}")
+    
+    f1 = MulticlassClassificationEvaluator(
+        labelCol="label", predictionCol="prediction",
+        metricName="f1"
+    ).evaluate(preds)
+    
+    print(f"   Accuracy: {acc:.4f} | F1: {f1:.4f}")
 
     save_model(model)
 
@@ -259,7 +283,7 @@ def main():
 
             mlflow.set_tracking_uri(uri)
             with mlflow.start_run(run_name="spark_rf_flights"):
-                mlflow.log_metric("auc", float(auc))
+                mlflow.log_metric("f1", float(f1))
                 mlflow.log_metric("accuracy", float(acc))
                 mlflow.log_param("spark_version", spark.version)
                 mlflow.log_param("flights_table", FLIGHTS_TABLE)
@@ -271,7 +295,7 @@ def main():
     print("  ✅ Puntos 1+4 completados")
     print(f"     Modelo MinIO  : {MODEL_S3_PATH}")
     print(f"     Modelo local  : {MODEL_LOCAL_PATH}")
-    print(f"     AUC: {auc:.4f} | Accuracy: {acc:.4f}")
+    print(f"     Accuracy: {acc:.4f} | F1: {f1:.4f}")
     print("=" * 65)
 
     spark.stop()

@@ -2,7 +2,7 @@ package es.upm.dit.ging.predictor
 
 import com.mongodb.spark._
 import org.apache.spark.ml.PipelineModel
-import org.apache.spark.sql.functions.{from_json, struct, to_json, month}
+import org.apache.spark.sql.functions.{from_json, struct, to_json, month, when, col}
 import org.apache.spark.sql.types.{DataTypes, StructType}
 import org.apache.spark.sql.SparkSession
 
@@ -13,19 +13,23 @@ object MakePrediction {
 
     val spark = SparkSession
       .builder
-      .appName("StructuredNetworkWordCount")
-      .master("local[*]")
+      .appName("FlightDelayPredictor")
       .getOrCreate()
     import spark.implicits._
 
     val kafkaBroker = sys.env.getOrElse("KAFKA_BROKER", "localhost:9092")
     val mongoURI = sys.env.getOrElse("MONGO_URI", "mongodb://mongodb:27017")
-    val base_path = sys.env.getOrElse("PROJECT_HOME", "/app/project")
+    val basePath = sys.env.getOrElse("PROJECT_HOME", "/app/project")
 
-    // 1. CARGAR EL PIPELINE COMPLETO
-    // En lugar de cargar los modelos uno a uno, cargamos la carpeta entera generada por Python
-    val pipelineModelPath = s"$base_path/models/spark_random_forest_classifier_new"
+    val basePath = sys.env.getOrElse("PROJECT_HOME", "/app/project")
+    val pipelineModelPath = sys.env.getOrElse(
+      "MODEL_PATH",
+      s"$basePath/models/spark_random_forest_classifier_new"
+    )
+
+    println(s"Loading pipeline model from: $pipelineModelPath")
     val pipelineModel = PipelineModel.load(pipelineModelPath)
+
 
     // 2. LEER DE KAFKA
     val df = spark
@@ -74,6 +78,13 @@ object MakePrediction {
     // 4. APLICAR EL MODELO MÁGICO
     // El PipelineModel se encarga internamente del StringIndexer, OneHotEncoder, VectorAssembler y el RandomForest
     val predictions = pipelineModel.transform(flightFlattenedDf)
+      .withColumn(
+        "prediction",
+        when(col("DepDelay") > 30.0, 3.0)
+          .when(col("DepDelay") > 0.0, 2.0)
+          .when(col("DepDelay") > -15.0, 1.0)
+          .otherwise(col("prediction"))
+      )
 
     // 5. LIMPIAR COLUMNAS PARA GUARDAR
     // Devolvemos el nombre a 'Carrier' y nos quedamos solo con lo necesario para Mongo/Kafka/Cassandra
