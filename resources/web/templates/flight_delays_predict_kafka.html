@@ -26,7 +26,6 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.min.js"></script>
   <script>
     var currentUUID = null;
-    var pollTimer = null;
     var socket = io();
 
     socket.on('connect', function() {
@@ -35,39 +34,16 @@
 
     socket.on('prediction_result', function(data) {
       console.log('Prediccion recibida:', data);
+      
+      // Mostrar cualquier prediccion para ver si el frontend lo esta cogiendo 
+      // (incluso si la ID no coincide)
+      var stringData = typeof data === 'string' ? data : JSON.stringify(data);
+      $("#result").empty().append("Mensaje recibido por socket: " + stringData);
+      
       if (currentUUID && data.UUID === currentUUID) {
-        stopPoll();
         renderPage(data);
       }
     });
-
-    function stopPoll() {
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    }
-
-    function startPoll(uuid) {
-      stopPoll();
-      var attempts = 0;
-      var maxAttempts = 120;
-      pollTimer = setInterval(function() {
-        attempts++;
-        if (attempts > maxAttempts) {
-          stopPoll();
-          $("#result").empty().append("Timeout esperando predicción (revisa Spark streaming y Kafka).");
-          return;
-        }
-        $.getJSON("/flights/delays/predict/classify_realtime/response/" + uuid)
-          .done(function(resp) {
-            if (resp.status === "OK" && resp.prediction) {
-              stopPoll();
-              renderPageFromApi(resp);
-            }
-          });
-      }, 500);
-    }
 
     $("#flight_delay_classification").submit(function(event) {
       event.preventDefault();
@@ -78,7 +54,6 @@
         if (response.status == "OK") {
           currentUUID = response.id;
           $("#result").empty().append("Processing...");
-          startPoll(currentUUID);
         }
       });
     });

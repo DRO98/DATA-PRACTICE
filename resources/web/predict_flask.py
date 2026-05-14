@@ -39,12 +39,12 @@ def kafka_listener():
             socketio.emit(
                 'prediction_result',
                 prediction,
-                namespace='/',
-                broadcast=True,
+                namespace='/'
             )
 
-listener_thread = threading.Thread(target=kafka_listener, daemon=True)
-listener_thread.start()
+# En vez de threading.Thread, usamos el gestor de hilos de SocketIO para compati
+# bilidad con eventlet/gevent sin problemas de concurrencia.
+socketio.start_background_task(kafka_listener)
 
 # --- Rutas originales (sin cambios) ---
 
@@ -187,7 +187,7 @@ def classify_flight_delays_realtime():
 
   prediction_features = dict(api_form_values)
   prediction_features['Distance'] = predict_utils.get_flight_distance(
-    client, api_form_values['Origin'], api_form_values['Dest'])
+    api_form_values['Origin'], api_form_values['Dest'])
   date_features_dict = predict_utils.get_regression_date_args(api_form_values['FlightDate'])
   for k, v in date_features_dict.items():
     prediction_features[k] = v
@@ -218,7 +218,7 @@ def flight_delays_page_kafka():
 def classify_flight_delays_realtime_response(unique_id):
   unique_id = (unique_id or "").strip()
   # El conector Mongo de Spark a veces escribe la clave en minúsculas según versión/config.
-  prediction = client.agile_data_science.flight_delay_ml_response.find_one(
+  prediction = client.agile_data_science.prediction_logs.find_one(
     {"$or": [{"UUID": unique_id}, {"uuid": unique_id}]}
   )
   response = {"status": "WAIT", "id": unique_id}

@@ -160,10 +160,8 @@ def prepare_features(df):
                               "Distance", "DepDelay"]
                 if c in df.columns]
 
-    for c in num_cols:
-        # En vez de 0, usar la media u otra imputación más razonable, pero
-        # por simplicidad lo mantenemos en 0 para no romper esquemas si no hay NAs.
-        df = df.fillna({c: 0})
+    # Un único fillna con dict evita N nodos extra en el plan lógico de Spark.
+    df = df.fillna({c: 0 for c in num_cols})
 
     # === BALANCEO DE CLASES (NUEVO) ===
     # Ya que ahora tenemos 4 clases, removeremos el balanceo o lo dejamos uniforme
@@ -251,6 +249,9 @@ def main():
 
     print("\n✂️  Split 80/20...")
     train_df, test_df = df.randomSplit([0.8, 0.2], seed=42)
+    # Cache antes de contar: evita releer desde Iceberg en el count() Y en el fit().
+    train_df.cache()
+    test_df.cache()
     print(f"   Train: {train_df.count():,} | Test: {test_df.count():,}")
 
     print("\n🏋️  Entrenando RandomForest...")
@@ -258,19 +259,21 @@ def main():
     print("   ✅ Completado")
 
     print("\n📊 Evaluando en test set...")
-    preds = model.transform(test_df)
-    
-    # Usar MulticlassClassificationEvaluator en lugar de BinaryClassificationEvaluator
-    # porque ahora manejamos 4 clases distintas (0, 1, 2, 3)
+    # Cache de preds: los dos evaluadores comparten la misma pasada de inferencia.
+    preds = model.transform(test_df).cache()
+    preds.count()  # materializa el cache antes de evaluar
+
     acc = MulticlassClassificationEvaluator(
         labelCol="label", predictionCol="prediction",
         metricName="accuracy"
     ).evaluate(preds)
-    
+
     f1 = MulticlassClassificationEvaluator(
         labelCol="label", predictionCol="prediction",
         metricName="f1"
     ).evaluate(preds)
+
+    preds.unpersist()
     
     print(f"   Accuracy: {acc:.4f} | F1: {f1:.4f}")
 

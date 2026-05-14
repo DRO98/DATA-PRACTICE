@@ -53,6 +53,8 @@ docker compose -f docker-compose.airflow.yml up -d
 docker compose ps
 docker compose logs lakehouse-setup lakehouse-train --tail 50
 docker compose logs spark-streaming --tail 40
+docker compose up -d spark-streaming
+docker logs -f spark-streaming
 docker compose -p practica_airflow -f docker-compose.airflow.yml ps
 ```
 
@@ -85,7 +87,7 @@ docker compose down
 **Acceso remoto por SSH (ejemplo):** si entras a una VM en la nube, sueles hacer túnel para ver las UIs en tu portátil:
 
 ```bash
-ssh -L 15001:localhost:5001 -L 15002:localhost:5002 -L 18088:localhost:8088 -L 19000:localhost:9000 -L 19001:localhost:9001 -L 19042:localhost:9042 -L 17017:localhost:27017 -L 19092:localhost:9092 alejandro.cuevas@34.175.228.195
+ssh -L 15001:localhost:5001 -L 15002:localhost:5002 -L 18088:localhost:8088 -L 19000:localhost:9000 -L 19001:localhost:9001 -L 19042:localhost:9042 -L 17017:localhost:27017 -L 19092:localhost:9092 -L 18080:localhost:8081 alejandro.cuevas@34.175.199.236
 
 ssh -i /ruta/a/tu_clave -L 5001:localhost:5001 -L 9001:localhost:9001 -L 8088:localhost:8088 -L 5002:localhost:5002 usuario@IP_DE_LA_VM -N
 ```
@@ -116,7 +118,7 @@ mongosh "mongodb://localhost:17017/agile_data_science"
 ```
 Dentro:
 ```javascript
-db.flight_delay_ml_response.find().limit(5)
+db.prediction_logs.find().limit(5)
 ```
 
 #### Kafka (más fácil desde la VM)
@@ -129,126 +131,262 @@ docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-serv
 
 ## 5. Kubernetes (GKE) — día de la práctica
 
-**Si el cluster ya existe:**
+### Arquitectura
 
+Spark Standalone `--deploy-mode cluster`: el pod `spark-streaming` solo hace spark-submit; el driver (`MakePrediction`) corre dentro de un pod `spark-worker`. Modelo cargado desde MinIO (`s3a://lakehouse/models/...`).
+
+Orden de arranque y dependencias:
+```
+MongoDB / Cassandra / Kafka / MinIO  →  minio-init · kafka-topics-init · cassandra-init
+  →  distances-loader  →  lakehouse-setup (~2 min)  →  lakehouse-train (~10-20 min)
+  →  spark-streaming (driver RUNNING en worker)  +  flask-app
+```
+
+---
+
+### Si el cluster ya existe
+
+```bash
 gcloud config set account trabajotecweb@gmail.com
 gcloud config set project practica-creativa-494708
 
 gcloud container clusters get-credentials practica-bigdata-clu \
   --zone=europe-southwest1-b \
-  --project practica-creativa-494708
+  --project=practica-creativa-494708
 
 cd ~/practica_creativa
-kubectl get nodes
+kubectl get nodes        # debe mostrar 2 nodos Ready
+kubectl get pods -n bigdata   # ver qué está corriendo
+```
 
-**Si el cluster no existe:**
+---
+
+### Si el cluster NO existe — procedimiento completo de examen
+
+> Las imágenes ya están en GCR de sesiones anteriores. No hace falta rebuild.
+
+#### 1. Crear el cluster (~5 min)
+
+```bash
+gcloud config set account trabajotecweb@gmail.com
+gcloud config set project practica-creativa-494708
 
 gcloud container clusters create practica-bigdata-clu \
   --zone=europe-southwest1-b \
   --num-nodes=2 \
   --machine-type=e2-standard-4 \
-  --disk-size=50GB \
+  --disk-size=70GB \
   --project=practica-creativa-494708
 
-Luego:
+# Esperar hasta STATUS = RUNNING
+gcloud container clusters list --project=practica-creativa-494708
+```
 
+#### 2. Conectar kubectl
+
+```bash
+gcloud container clusters get-credentials practica-bigdata-clu \
+  --zone=europe-southwest1-b \
+  --project=practica-creativa-494708
+
+cd ~/practica_creativa
+kubectl get nodes   # 2 nodos en Ready
+```
+
+#### 3. Namespace y ConfigMaps
+
+```bash
 kubectl create namespace bigdata --dry-run=client -o yaml | kubectl apply -f -
 
+# Script de carga (admite --dry-run, es pequeño)
 kubectl create configmap distances-script \
-  --from-file=resources/load_distances_to_cassandra.py \
+  --from-file=load_distances_to_cassandra.py=resources/load_distances_to_cassandra.py \
   -n bigdata --dry-run=client -o yaml | kubectl apply -f -
 
+# Datos de distancias — SIN --dry-run (fichero > 262 KB, superaría el límite de anotación)
 kubectl delete configmap distances-data -n bigdata --ignore-not-found
-
 kubectl create configmap distances-data \
   --from-file=origin_dest_distances.jsonl=data/origin_dest_distances.jsonl \
   -n bigdata
+```
 
+#### 4. Desplegar todo
+
+```bash
 kubectl apply -f k8s-manifests.yaml
-kubectl get pods -n bigdata -w
+kubectl get pods -n bigdata -w   # seguir el arranque en tiempo real
+```
 
+#### 5. Monitorizar el arranque en orden
 
-**Cuando lakehouse-train esté Complete:**
+**StatefulSets listos (~3-5 min)**
+```bash
+kubectl get statefulsets -n bigdata
+# Esperar: cassandra-0, kafka-0, minio-0, mongodb-0 → Running 1/1
+```
 
-kubectl rollout restart deployment/spark-streaming -n bigdata
-kubectl rollout status deployment/spark-streaming -n bigdata
-
-**Comprobación final:**
-
+**Jobs de init completos (~5-10 min)**
+```bash
 kubectl get jobs -n bigdata
-kubectl get pods -n bigdata
-kubectl get svc flask-app -n bigdata
+# minio-init, kafka-topics-init, cassandra-init, distances-loader → Complete
+# Si alguno falla:
+kubectl logs -f job/cassandra-init -n bigdata
+kubectl logs -f job/distances-loader -n bigdata
+```
 
-**Para ver cada uno** En la VM:
+**lakehouse-setup (~2 min)**
+```bash
+kubectl logs -f job/lakehouse-setup -n bigdata
+# Termina con: ✅ Punto 1 completado
+```
 
+**lakehouse-train (~10-20 min) ← el más lento**
+```bash
+kubectl logs -f job/lakehouse-train -n bigdata
+# Termina con: ✅ Modelo guardado en MinIO
+```
 
-kubectl port-forward -n bigdata svc/minio 9001:9001
+**spark-streaming — driver RUNNING**
+```bash
+kubectl logs -f deployment/spark-streaming -n bigdata
+# Línea clave: [HH:MM:SS] Driver state: RUNNING  (se repite cada 30 s → OK)
+```
 
-gcloud compute ssh practica-bigdata \
-  --zone=europe-southwest1-b \
-  --project=practica-creativa-494708 \
-  -- -L 8080:localhost:8080 -L 18081:localhost:18081 -L 18080:localhost:18080
+> spark-streaming tiene un init container que espera el modelo en MinIO hasta 15 min. Si lakehouse-train tarda más, el pod se reinicia solo y vuelve a esperar — no es error.
 
-contra-upm
+#### 6. Comprobación final
 
-kubectl port-forward -n bigdata svc/spark-master 18080:8080
+```bash
+kubectl get jobs -n bigdata      # todos Complete
+kubectl get pods -n bigdata      # todos Running, 0 reinicios en spark-streaming
+kubectl get svc flask-app -n bigdata   # anotar la EXTERNAL-IP
+```
 
+---
+
+### URLs de los servicios en K8s
+
+| Servicio | Cómo acceder | URL |
+|---|---|---|
+| **Flask — predicción** | IP externa directa | `http://<EXTERNAL-IP>/flights/delays/predict_kafka` |
+| **Spark Master UI** | Port-forward | `kubectl port-forward -n bigdata svc/spark-master 18080:8080` → http://localhost:18080 |
+| **MinIO Console** | Port-forward | `kubectl port-forward -n bigdata svc/minio 9001:9001` → http://localhost:9001 (minioadmin / minioadmin123) |
+| **Spark Worker UI** | Port-forward al pod | `kubectl port-forward -n bigdata pod/<NOMBRE_WORKER> 18081:8081` → http://localhost:18081 |
+
+```bash
+# Obtener nombre del pod worker para el port-forward:
 kubectl get pods -n bigdata -l app=spark-worker
+```
 
-kubectl port-forward -n bigdata pod/NOMBRE_WORKER 18081:8081
+---
 
-kubectl exec -it deployment/cassandra -n bigdata -- cqlsh cassandra 9042
+### Verificar datos en Cassandra y MongoDB
 
+```bash
+kubectl exec -it statefulset/cassandra -n bigdata -- cqlsh cassandra 9042
+```
+```sql
 USE agile_data_science;
-DESCRIBE TABLES;
-
 SELECT COUNT(*) FROM origin_dest_distances;
-
 SELECT uuid, origin, dest, carrier, depdelay, prediction, timestamp
-FROM flight_delay_ml_response
-LIMIT 10;
-
+  FROM flight_delay_ml_response LIMIT 10;
 exit
+```
 
-
-kubectl exec -it deployment/mongodb -n bigdata -- mongosh
-
+```bash
+kubectl exec -it statefulset/mongodb -n bigdata -- mongosh
+```
+```javascript
 use agile_data_science
-db.flight_delay_ml_response.countDocuments()
-db.flight_delay_ml_response.find().sort({Timestamp:-1}).limit(5)
+db.prediction_logs.countDocuments()
+db.prediction_logs.find().sort({Timestamp:-1}).limit(5)
 exit
+```
 
+---
 
+### Diagnóstico — spark-streaming en crash loop
+
+Si el pod tiene muchos RESTARTS y el driver se queda en SUBMITTED:
+
+```bash
+# 1. Parar el pod
+kubectl scale deployment spark-streaming --replicas=0 -n bigdata
+
+# 2. Matar todos los drivers acumulados (zombis)
+kubectl exec -n bigdata deployment/spark-master -- sh -c '
+  MASTER_IP=$SPARK_LOCAL_IP
+  for id in $(curl -s "http://${MASTER_IP}:8080/json/" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for x in d.get(\"activedrivers\", []): print(x[\"id\"])
+"); do
+    curl -s -X POST "http://${MASTER_IP}:6066/v1/submissions/kill/$id" > /dev/null
+  done
+  echo "Drivers cancelados."
+'
+
+# 3. Volver a levantar — el driver irá RUNNING en segundos
+kubectl scale deployment spark-streaming --replicas=1 -n bigdata
+kubectl logs -f deployment/spark-streaming -n bigdata
+```
+
+---
+
+### (Solo si cambiaron imágenes) Build y push a GCR
+
+```bash
+cd ~/practica_creativa
+gcloud auth configure-docker
+
+docker build -t gcr.io/practica-creativa-494708/spark-worker:latest -f spark-worker.Dockerfile .
+docker push gcr.io/practica-creativa-494708/spark-worker:latest
+
+docker build -t gcr.io/practica-creativa-494708/spark-streaming:latest -f spark-streaming.Dockerfile .
+docker push gcr.io/practica-creativa-494708/spark-streaming:latest
+
+docker build -t gcr.io/practica-creativa-494708/lakehouse:latest -f lakehouse.Dockerfile .
+docker push gcr.io/practica-creativa-494708/lakehouse:latest
+
+docker build -t gcr.io/practica-creativa-494708/flask-app:latest -f flask.Dockerfile .
+docker push gcr.io/practica-creativa-494708/flask-app:latest
+```
+
+Tras el push, reiniciar los deployments afectados:
+```bash
+kubectl rollout restart deployment/spark-streaming deployment/spark-worker deployment/flask-app -n bigdata
+```
+
+---
 
 ### Para consumir lo mínimo posible
 
-gcloud config get-value project -> Proyecto (TU_PROYECTO)  
-gcloud container clusters list -> NOMBRE_DEL_CLUSTER, ZONA
-gcloud compute instances list -- -> VM
+```bash
+gcloud container clusters list --project=practica-creativa-494708
+gcloud compute instances list --project=practica-creativa-494708
+```
 
-1. **GKE (lo importante)**  
-   - **Máximo ahorro:** borrar el **clúster** cuando no lo necesites. Al volver, creas otro clúster y vuelves a desplegar (`kubectl apply`, Jobs, imágenes en registry si las mantienes).  
-     ```bash
-     gcloud container clusters delete NOMBRE_DEL_CLUSTER --zone ZONA --project TU_PROYECTO
-     gcloud container clusters delete practica-bigdata-clu \
-      --zone=europe-southwest1-b \
-      --project=practica-creativa-494708
-     ```  
-  
-2. **VM de Compute Engine** (si trabajas por SSH en una VM aparte)  
-   - **Parar** la instancia: dejas de pagar casi todo el cómputo; **sí** sueles seguir pagando el **disco** del boot disk.  
-     ```bash
-     gcloud compute instances stop NOMBRE_VM --zone ZONA --project TU_PROYECTO
-     gcloud compute instances stop practica-bigdata --zone europe-southwest1-b --project practica-creativa-494708
-     ```  
-   - Para arrancar de nuevo: `gcloud compute instances start ...`.
-   gcloud compute instances start practica-bigdata --zone europe-southwest1-b --project practica-creativa-494708
+1. **GKE — máximo ahorro**: borrar el cluster (borra nodos, PVCs y datos).
+   ```bash
+   gcloud container clusters delete practica-bigdata-clu \
+     --zone=europe-southwest1-b \
+     --project=practica-creativa-494708
+   ```
+   Al volver, seguir desde "Si el cluster NO existe".
 
-3. **IPs y LoadBalancer**  
-   - Al borrar el Service `LoadBalancer` o el cluster, la **IP externa de Flask cambia** la próxima vez (salvo que configures IP estática reservada y la asocies al Service, nivel avanzado). Es normal: no es un error, hay que usar la **nueva IP**.
+2. **VM de Compute Engine** (si trabajas por SSH en una VM aparte):
+   ```bash
+   # Parar (ahorra cómputo, el disco sigue costando)
+   gcloud compute instances stop practica-bigdata \
+     --zone=europe-southwest1-b --project=practica-creativa-494708
+   # Arrancar de nuevo
+   gcloud compute instances start practica-bigdata \
+     --zone=europe-southwest1-b --project=practica-creativa-494708
+   ```
 
-4. **Docker en local**  
-   - `docker compose down` (y el de Airflow). Con `-v` borras datos locales de BBDD/MinIO.
+3. **IPs y LoadBalancer**: al borrar el cluster la IP externa de Flask cambia. Es normal, usar la nueva IP.
+
+4. **Docker en local**: `docker compose down` (con `-v` para borrar datos de BBDD/MinIO).
 
 
 

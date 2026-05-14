@@ -73,6 +73,7 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "a_very_secret_and_static_key_for_this_project"
     depends_on:
       postgres-airflow:
         condition: service_healthy
@@ -90,6 +91,8 @@ services:
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "124"
     ports:
       - "8088:8080"
     depends_on:
@@ -112,6 +115,8 @@ services:
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "124"
     depends_on:
       postgres-airflow:
         condition: service_healthy

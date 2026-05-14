@@ -8,21 +8,38 @@ import org.apache.spark.sql.SparkSession
 
 object MakePrediction {
 
+  // In Spark standalone cluster mode, spark.driverEnv.* are passed as JVM system
+  // properties (-D flags), not OS env vars. Read sys.env first, fall back to sys.props.
+  private def conf(envName: String, default: String): String =
+    sys.env.getOrElse(envName,
+      sys.props.getOrElse(s"spark.driverEnv.$envName", default))
+
   def main(args: Array[String]): Unit = {
     println("Flight predictor starting...")
+
+    // In K8s standalone cluster mode, the DriverWrapper may advertise the pod hostname
+    // instead of the pod IP, breaking executor connectivity. Force spark.driver.host
+    // to the pod IP before SparkSession is created.
+    sys.env.get("SPARK_LOCAL_IP").foreach { ip =>
+      System.setProperty("spark.driver.host", ip)
+      System.setProperty("spark.driver.bindAddress", ip)
+    }
+
+    val cassandraHost = conf("CASSANDRA_HOST", "cassandra")
 
     val spark = SparkSession
       .builder
       .appName("FlightDelayPredictor")
+      .config("spark.cassandra.connection.host", cassandraHost)
       .getOrCreate()
     import spark.implicits._
 
-    val kafkaBroker = sys.env.getOrElse("KAFKA_BROKER", "localhost:9092")
-    val mongoURI = sys.env.getOrElse("MONGO_URI", "mongodb://mongodb:27017")
-    val basePath = sys.env.getOrElse("PROJECT_HOME", "/app/project")
+    val kafkaBroker = conf("KAFKA_BROKER", "localhost:9092")
+    val mongoURI    = conf("MONGO_URI",    "mongodb://mongodb:27017")
+    val basePath    = conf("PROJECT_HOME", "/app/project")
 
-    val basePath = sys.env.getOrElse("PROJECT_HOME", "/app/project")
-    val pipelineModelPath = sys.env.getOrElse(
+    // Check if we use minio for model
+    val pipelineModelPath = conf(
       "MODEL_PATH",
       s"$basePath/models/spark_random_forest_classifier_new"
     )
@@ -73,7 +90,7 @@ object MakePrediction {
       "flight.Carrier as UniqueCarrier",   // Python lo entrenó llamándolo UniqueCarrier
       "flight.UUID",
       "flight.Distance"
-    )
+    ).repartition(4) // FIX: Break Kafka metadata serialization issues by repartitioning
 
     // 4. APLICAR EL MODELO MÁGICO
     // El PipelineModel se encarga internamente del StringIndexer, OneHotEncoder, VectorAssembler y el RandomForest
@@ -89,17 +106,18 @@ object MakePrediction {
     // 5. LIMPIAR COLUMNAS PARA GUARDAR
     // Devolvemos el nombre a 'Carrier' y nos quedamos solo con lo necesario para Mongo/Kafka/Cassandra
     val finalPredictions = predictions
-      .withColumnRenamed("UniqueCarrier", "Carrier") 
+      .withColumnRenamed("UniqueCarrier", "Carrier")
       .select("UUID", "Origin", "Dest", "Carrier", "FlightDate", "DepDelay", "prediction", "Timestamp")
 
-    // === ESCRIBIR EN MONGODB ===
+    // === ESCRIBIR EN MONGODB (Solo para logs/monitorización) ===
     finalPredictions
+      .withColumn("status", org.apache.spark.sql.functions.lit("success"))
       .writeStream
       .format("mongodb")
       .option("spark.mongodb.connection.uri", mongoURI)
       .option("spark.mongodb.database", "agile_data_science")
       .option("checkpointLocation", "/tmp/mongo_checkpoint")
-      .option("spark.mongodb.collection", "flight_delay_ml_response")
+      .option("spark.mongodb.collection", "prediction_logs")
       .outputMode("append")
       .start()
 
@@ -137,12 +155,7 @@ object MakePrediction {
       .outputMode("append")
       .start()
 
-    // === CONSOLA (DEBUG) ===
-    finalPredictions
-      .writeStream
-      .outputMode("append")
-      .format("console")
-      .start()
-      .awaitTermination()
+    // === AWAIT TERMINATION (sin console sink para evitar ClassCastException) ===
+    spark.streams.awaitAnyTermination()
   }
 }

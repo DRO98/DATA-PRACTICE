@@ -5,9 +5,34 @@ metadata:
 
 ---
 # ──────────────────────────────────────────────
-# 1. CONFIGMAPS
+# MIGRACIÓN DESDE VERSIÓN ANTERIOR
+# Si ya existía un despliegue previo, elimina los Deployments que han pasado
+# a StatefulSet antes de aplicar este archivo:
+#
+#   kubectl delete deployment cassandra mongodb kafka minio -n bigdata --ignore-not-found
+#
+# Los StatefulSet crearán PVCs nuevos (datos frescos). Los Jobs de init
+# se re-ejecutarán igual que en un despliegue desde cero.
 # ──────────────────────────────────────────────
 
+---
+# ──────────────────────────────────────────────
+# SECRETS
+# ──────────────────────────────────────────────
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+  namespace: bigdata
+type: Opaque
+stringData:
+  access-key: minioadmin
+  secret-key: minioadmin123
+
+---
+# ──────────────────────────────────────────────
+# 1. CONFIGMAPS
+# ──────────────────────────────────────────────
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -54,13 +79,28 @@ data:
 ---
 # ──────────────────────────────────────────────
 # 2. INFRAESTRUCTURA — MongoDB
+# Headless service: DNS de StatefulSet + resolución por nombre de servicio
 # ──────────────────────────────────────────────
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Service
 metadata:
   name: mongodb
   namespace: bigdata
 spec:
+  clusterIP: None
+  selector:
+    app: mongodb
+  ports:
+    - port: 27017
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mongodb
+  namespace: bigdata
+spec:
+  serviceName: mongodb
   replicas: 1
   selector:
     matchLabels:
@@ -75,6 +115,13 @@ spec:
           image: mongo:7.0.31
           ports:
             - containerPort: 27017
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "1Gi"
           readinessProbe:
             exec:
               command:
@@ -85,32 +132,57 @@ spec:
             initialDelaySeconds: 20
             periodSeconds: 10
             failureThreshold: 6
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: mongodb
-  namespace: bigdata
-spec:
-  selector:
-    app: mongodb
-  ports:
-    - port: 27017
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command:
+                - mongosh
+                - --eval
+                - "db.runCommand('ping').ok"
+                - --quiet
+            initialDelaySeconds: 40
+            periodSeconds: 30
+            failureThreshold: 5
+            timeoutSeconds: 10
+          volumeMounts:
+            - name: mongodb-data
+              mountPath: /data/db
+  volumeClaimTemplates:
+    - metadata:
+        name: mongodb-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
 
 ---
 # ──────────────────────────────────────────────
 # CASSANDRA
+# Headless service: necesario para StatefulSet y resolución DNS intra-cluster
 # ──────────────────────────────────────────────
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Service
 metadata:
   name: cassandra
   namespace: bigdata
 spec:
+  clusterIP: None
+  selector:
+    app: cassandra
+  ports:
+    - port: 9042
+      name: cql
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cassandra
+  namespace: bigdata
+spec:
+  serviceName: cassandra
   replicas: 1
-  strategy:
-    type: Recreate
   selector:
     matchLabels:
       app: cassandra
@@ -131,6 +203,13 @@ spec:
               value: "512M"
             - name: HEAP_NEWSIZE
               value: "128M"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1.5Gi"
           readinessProbe:
             exec:
               command:
@@ -141,30 +220,59 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 30
             failureThreshold: 12
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status | grep -E '^UN'"
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 5
+          volumeMounts:
+            - name: cassandra-data
+              mountPath: /var/lib/cassandra
+  volumeClaimTemplates:
+    - metadata:
+        name: cassandra-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
 
 ---
+# ──────────────────────────────────────────────
+# KAFKA (KRaft, single-node)
+# Nota: CONTROLLER_QUORUM_VOTERS usa localhost porque controller y broker
+# corren en el mismo pod (mismo proceso JVM). Para escalar a 3+ brokers
+# habría que cambiar a kafka-0.kafka.bigdata.svc.cluster.local:9093, etc.
+# Headless service: resolución DNS por nombre de servicio + pod DNS del StatefulSet
+# ──────────────────────────────────────────────
 apiVersion: v1
 kind: Service
-metadata:
-  name: cassandra
-  namespace: bigdata
-spec:
-  selector:
-    app: cassandra
-  ports:
-    - port: 9042
-      name: cql
-
----
-# ──────────────────────────────────────────────
-# KAFKA
-# ──────────────────────────────────────────────
-apiVersion: apps/v1
-kind: Deployment
 metadata:
   name: kafka
   namespace: bigdata
 spec:
+  clusterIP: None
+  selector:
+    app: kafka
+  ports:
+    - port: 9092
+      name: broker
+    - port: 9093
+      name: controller
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: bigdata
+spec:
+  serviceName: kafka
   replicas: 1
   selector:
     matchLabels:
@@ -174,6 +282,10 @@ spec:
       labels:
         app: kafka
     spec:
+      securityContext:
+        fsGroup: 1000
+        runAsUser: 1000
+        runAsGroup: 1000
       containers:
         - name: kafka
           image: apache/kafka:4.2.0
@@ -207,40 +319,67 @@ spec:
               value: "5L6g3nShT-eMCtK--X86sw"
             - name: KAFKA_INTER_BROKER_LISTENER_NAME
               value: "PLAINTEXT"
-
+            - name: KAFKA_LOG_DIRS
+              value: "/var/lib/kafka/data"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "768Mi"
+            limits:
+              cpu: "500m"
+              memory: "1.5Gi"
           readinessProbe:
             tcpSocket:
               port: 9092
             initialDelaySeconds: 30
             periodSeconds: 10
             failureThreshold: 6
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: kafka
-  namespace: bigdata
-spec:
-  selector:
-    app: kafka
-  ports:
-    - port: 9092
-      name: broker
-    - port: 9093
-      name: controller
-
+          livenessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          volumeMounts:
+            - name: kafka-data
+              mountPath: /var/lib/kafka
+  volumeClaimTemplates:
+    - metadata:
+        name: kafka-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
 
 ---
 # ──────────────────────────────────────────────
 # 3. MINIO
+# StatefulSet con PVC — reemplaza el emptyDir anterior.
+# Credenciales desde Secret minio-credentials.
 # ──────────────────────────────────────────────
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Service
 metadata:
   name: minio
   namespace: bigdata
 spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+      name: api
+    - port: 9001
+      name: console
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  namespace: bigdata
+spec:
+  serviceName: minio
   replicas: 1
   selector:
     matchLabels:
@@ -256,39 +395,49 @@ spec:
           args: ["server", "/data", "--console-address", ":9001"]
           env:
             - name: MINIO_ROOT_USER
-              value: "minioadmin"
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
             - name: MINIO_ROOT_PASSWORD
-              value: "minioadmin123"
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
           ports:
             - containerPort: 9000
             - containerPort: 9001
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "1Gi"
           readinessProbe:
             httpGet:
               path: /minio/health/live
               port: 9000
             initialDelaySeconds: 20
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 40
+            periodSeconds: 30
+            failureThreshold: 5
           volumeMounts:
             - name: minio-data
               mountPath: /data
-      volumes:
-        - name: minio-data
-          emptyDir: {}
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: minio
-  namespace: bigdata
-spec:
-  selector:
-    app: minio
-  ports:
-    - port: 9000
-      name: api
-    - port: 9001
-      name: console
+  volumeClaimTemplates:
+    - metadata:
+        name: minio-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
 
 ---
 # ──────────────────────────────────────────────
@@ -321,11 +470,22 @@ spec:
       containers:
         - name: mc
           image: minio/mc:latest
+          env:
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
           command:
             - /bin/sh
             - -c
             - |
-              mc alias set local http://minio:9000 minioadmin minioadmin123
+              mc alias set local http://minio:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY"
               mc mb -p local/lakehouse || true
               mc ls local/lakehouse
 
@@ -374,7 +534,6 @@ spec:
 
 ---
 # Cassandra: crear keyspace y tablas
-# FIX: el init container ahora espera Cassandra, NO Kafka
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -386,7 +545,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       initContainers:
-        - name: wait-for-cassandra   # FIX: antes esperaba Kafka por error
+        - name: wait-for-cassandra
           image: cassandra:4.1
           command:
             - /bin/bash
@@ -417,7 +576,6 @@ spec:
 
 ---
 # Distances loader: carga origin_dest_distances a Cassandra
-# FIX: script y datos montados desde ConfigMaps correctamente definidos
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -470,6 +628,10 @@ spec:
 ---
 # ──────────────────────────────────────────────
 # 5. SPARK CLUSTER
+# Modo distribuido: master + 2 workers registrados en spark://spark-master:7077.
+# spark-streaming usa --deploy-mode cluster: el DriverWrapper corre en un worker.
+# SPARK_LOCAL_IP=podIP en master y workers es crítico para que el driver
+# (DriverWrapper) anuncie su pod IP en lugar del hostname no-resolvable del pod.
 # ──────────────────────────────────────────────
 apiVersion: apps/v1
 kind: Deployment
@@ -491,31 +653,43 @@ spec:
       enableServiceLinks: false
       containers:
         - name: spark-master
-          image: gcr.io/practica-creativa-494708/lakehouse:latest
-          imagePullPolicy: Always
+          image: apache/spark:4.1.1
+          env:
+            - name: SPARK_LOCAL_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           command:
             - /bin/bash
             - -c
             - |
               unset SPARK_MASTER_PORT
-              exec ${SPARK_HOME}/bin/spark-class org.apache.spark.deploy.master.Master \
+              exec /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master \
                 --host 0.0.0.0 \
                 --port 7077 \
                 --webui-port 8080
-
           ports:
             - containerPort: 7077
             - containerPort: 8080
+            - containerPort: 6066
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "1Gi"
           readinessProbe:
             tcpSocket:
               port: 7077
             initialDelaySeconds: 20
             periodSeconds: 10
-
-
-
-
-
+          livenessProbe:
+            tcpSocket:
+              port: 7077
+            initialDelaySeconds: 40
+            periodSeconds: 30
+            failureThreshold: 5
 
 ---
 apiVersion: v1
@@ -531,15 +705,19 @@ spec:
       name: cluster
     - port: 8080
       name: webui
+    - port: 6066
+      name: rest
 
 ---
+# Spark Workers — 2 réplicas que se registran automáticamente en el master.
+# Para escalar: kubectl scale deployment spark-worker --replicas=N -n bigdata
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: spark-worker-1
+  name: spark-worker
   namespace: bigdata
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: spark-worker
@@ -562,18 +740,40 @@ spec:
               echo "Spark master listo."
       containers:
         - name: spark-worker
-          image: gcr.io/practica-creativa-494708/lakehouse:latest
+          image: gcr.io/practica-creativa-494708/spark-worker:latest
           imagePullPolicy: Always
+          env:
+            - name: SPARK_LOCAL_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           command:
             - /bin/bash
             - -c
             - |
+              echo "spark.driver.host ${SPARK_LOCAL_IP}" >> /opt/spark/conf/spark-defaults.conf
               unset SPARK_MASTER_PORT
-              exec ${SPARK_HOME}/bin/spark-class org.apache.spark.deploy.worker.Worker \
+              exec /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker \
                 spark://spark-master:7077
-
-
-
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1.5Gi"
+            limits:
+              cpu: "1"
+              memory: "3Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: 8081
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
 
 ---
 # ──────────────────────────────────────────────
@@ -594,11 +794,22 @@ spec:
       initContainers:
         - name: wait-minio-bucket
           image: minio/mc:latest
+          env:
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
           command:
             - /bin/sh
             - -c
             - |
-              mc alias set local http://minio:9000 minioadmin minioadmin123
+              mc alias set local http://minio:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY"
               echo "Esperando bucket lakehouse..."
               for i in $(seq 1 60); do
                 if mc ls local/lakehouse >/dev/null 2>&1; then
@@ -617,31 +828,29 @@ spec:
             - name: MINIO_ENDPOINT
               value: "http://minio:9000"
             - name: MINIO_ACCESS
-              value: "minioadmin"
-            - name: MINIO_SECRET
-              value: "minioadmin123"
-            - name: POD_IP
               valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
+            - name: MINIO_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
           command: ["spark-submit"]
           args:
             - --master
-            - "spark://spark-master:7077"
+            - "local[*]"
             - --packages
             - "org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262"
             - --conf
             - "spark.hadoop.fs.s3a.endpoint=http://minio:9000"
             - --conf
-            - "spark.hadoop.fs.s3a.access.key=minioadmin"
+            - "spark.hadoop.fs.s3a.access.key=$(MINIO_ACCESS)"
             - --conf
-            - "spark.hadoop.fs.s3a.secret.key=minioadmin123"
+            - "spark.hadoop.fs.s3a.secret.key=$(MINIO_SECRET)"
             - --conf
             - "spark.hadoop.fs.s3a.path.style.access=true"
-            - --conf
-            - "spark.driver.host=$(POD_IP)"
-            - --conf
-            - "spark.driver.bindAddress=0.0.0.0"
             - /app/project/resources/setup_lakehouse.py
 
 ---
@@ -659,11 +868,22 @@ spec:
       initContainers:
         - name: wait-iceberg-metadata
           image: minio/mc:latest
+          env:
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
           command:
             - /bin/sh
             - -c
             - |
-              mc alias set local http://minio:9000 minioadmin minioadmin123
+              mc alias set local http://minio:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY"
               echo "Esperando metadata Iceberg (lakehouse-setup)..."
               for i in $(seq 1 90); do
                 if mc ls local/lakehouse/flights/data/metadata/ >/tmp/metadata_ls 2>/dev/null && [ -s /tmp/metadata_ls ]; then
@@ -682,18 +902,23 @@ spec:
             - name: MINIO_ENDPOINT
               value: "http://minio:9000"
             - name: MINIO_ACCESS
-              value: "minioadmin"
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
             - name: MINIO_SECRET
-              value: "minioadmin123"
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
             - name: SPARK_MASTER
-              value: "spark://spark-master:7077"
+              value: "local[*]"
             - name: MODEL_PATH
               value: "s3a://lakehouse/models/spark_random_forest_classifier_new"
             - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-
+              value: "127.0.0.1"
+            - name: SPARK_DRIVER_MEMORY
+              value: "5g"
           command:
             - /bin/bash
             - /app/project/resources/airflow_train_entrypoint.sh
@@ -768,6 +993,26 @@ spec:
               value: "/app"
           ports:
             - containerPort: 5001
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "250m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /flights/delays/predict_kafka
+              port: 5001
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: 5001
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 5
 
 ---
 apiVersion: v1
@@ -786,6 +1031,11 @@ spec:
 ---
 # ──────────────────────────────────────────────
 # 8. SPARK STREAMING
+# deploy-mode cluster: el pod solo actúa como cliente de submit.
+# El DriverWrapper (MakePrediction) se lanza en un pod spark-worker.
+# Los JARs de conectores están pre-instalados en la imagen spark-worker.
+# El modelo se carga desde MinIO vía s3a:// (hadoop-aws en la imagen worker).
+# ──────────────────────────────────────────────
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -813,88 +1063,118 @@ spec:
                 echo "Esperando Kafka..."; sleep 5
               done
               echo "Kafka listo."
-
-        - name: wait-spark-master
-          image: busybox:1.36
+        - name: wait-spark-rest
+          image: curlimages/curl:8.5.0
           command:
             - /bin/sh
             - -c
             - |
-              until nc -z spark-master 7077; do
-                echo "Esperando Spark master..."; sleep 5
+              until curl -s http://spark-master:6066/ > /dev/null 2>&1; do
+                echo "Esperando Spark REST API (6066)..."; sleep 5
               done
-              echo "Spark master listo."
-
+              echo "Spark REST API lista."
         - name: wait-model-in-minio
           image: minio/mc:latest
+          env:
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: access-key
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secret-key
           command:
             - /bin/sh
             - -c
             - |
-              mc alias set lake http://minio:9000 minioadmin minioadmin123
+              mc alias set lake http://minio:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY"
               echo "Esperando modelo en MinIO..."
               for i in $(seq 1 90); do
-                if mc ls lake/lakehouse/models/spark_random_forest_classifier_new/metadata/ >/dev/null 2>&1; then
+                if mc stat lake/lakehouse/models/spark_random_forest_classifier_new/metadata/_SUCCESS >/dev/null 2>&1; then
                   echo "Modelo encontrado en MinIO."; exit 0
                 fi
-                echo "Modelo no disponible todavía, reintentando..."
+                echo "Modelo no disponible todavía ($i/90), reintentando..."
                 sleep 10
               done
               echo "Timeout esperando modelo en MinIO"; exit 1
-
       containers:
         - name: spark-streaming
           image: gcr.io/practica-creativa-494708/spark-streaming:latest
           imagePullPolicy: Always
           command:
-            - /opt/spark/bin/spark-submit
-          args:
-            - --class
-            - es.upm.dit.ging.predictor.MakePrediction
-            - --master
-            - "spark://spark-master:7077"
-            - --deploy-mode
-            - client
-            - --packages
-            - "org.mongodb.spark:mongo-spark-connector_2.13:10.4.1,org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1,org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262,com.datastax.spark:spark-cassandra-connector_2.13:3.5.0"
-            - --conf
-            - "spark.cassandra.connection.host=cassandra"
-            - --conf
-            - "spark.cassandra.connection.port=9042"
-            - --conf
-            - "spark.hadoop.fs.s3a.endpoint=http://minio:9000"
-            - --conf
-            - "spark.hadoop.fs.s3a.access.key=minioadmin"
-            - --conf
-            - "spark.hadoop.fs.s3a.secret.key=minioadmin123"
-            - --conf
-            - "spark.hadoop.fs.s3a.path.style.access=true"
-            - --conf
-            - "spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem"
-            - --conf
-            - "spark.driver.host=$(POD_IP)"
-            - --conf
-            - "spark.driver.bindAddress=0.0.0.0"
-            - /app/project/flight_prediction.jar
-          env:
-            - name: KAFKA_BROKER
-              value: "kafka:9092"
-            - name: MONGO_URI
-              value: "mongodb://mongodb:27017"
-            - name: CASSANDRA_HOST
-              value: "cassandra"
-            - name: PROJECT_HOME
-              value: "/app/project"
-            - name: MODEL_PATH
-              value: "s3a://lakehouse/models/spark_random_forest_classifier_new"
-            - name: MINIO_ENDPOINT
-              value: "http://minio:9000"
-            - name: MINIO_ACCESS
-              value: "minioadmin"
-            - name: MINIO_SECRET
-              value: "minioadmin123"
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+            - /bin/bash
+            - -c
+            - |
+              echo "==> Enviando job en --deploy-mode cluster a spark-master:7077..."
 
+              SUBMISSION_OUTPUT=$(spark-submit \
+                --class es.upm.dit.ging.predictor.MakePrediction \
+                --master spark://spark-master:7077 \
+                --deploy-mode cluster \
+                --conf 'spark.driver.memory=1g' \
+                --conf 'spark.executor.memory=1g' \
+                --conf 'spark.cassandra.connection.host=cassandra' \
+                --conf 'spark.hadoop.fs.s3a.endpoint=http://minio:9000' \
+                --conf 'spark.hadoop.fs.s3a.access.key=minioadmin' \
+                --conf 'spark.hadoop.fs.s3a.secret.key=minioadmin123' \
+                --conf 'spark.hadoop.fs.s3a.path.style.access=true' \
+                --conf 'spark.hadoop.fs.s3a.connection.ssl.enabled=false' \
+                --conf 'spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem' \
+                --conf 'spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider' \
+                --conf 'spark.hadoop.fs.s3a.threads.keepalivetime=60' \
+                --conf 'spark.hadoop.fs.s3a.connection.establish.timeout=30000' \
+                --conf 'spark.hadoop.fs.s3a.connection.timeout=200000' \
+                --conf 'spark.hadoop.fs.s3a.multipart.purge.age=86400' \
+                --conf 'spark.hadoop.fs.s3a.retry.interval=500' \
+                --conf 'spark.driverEnv.KAFKA_BROKER=kafka:9092' \
+                --conf 'spark.driverEnv.MONGO_URI=mongodb://mongodb:27017/' \
+                --conf 'spark.driverEnv.CASSANDRA_HOST=cassandra' \
+                --conf 'spark.driverEnv.PROJECT_HOME=/app/project' \
+                --conf 'spark.driverEnv.MODEL_PATH=s3a://lakehouse/models/spark_random_forest_classifier_new' \
+                --conf 'spark.driverEnv.MINIO_ENDPOINT=http://minio:9000' \
+                --conf 'spark.driverEnv.MINIO_ACCESS=minioadmin' \
+                --conf 'spark.driverEnv.MINIO_SECRET=minioadmin123' \
+                /app/project/flight_prediction.jar 2>&1)
+
+              echo "$SUBMISSION_OUTPUT"
+
+              SUBMISSION_ID=$(echo "$SUBMISSION_OUTPUT" | grep -oE 'driver-[0-9]+-[0-9]+' | head -1)
+
+              if [ -z "$SUBMISSION_ID" ]; then
+                echo "ERROR: No se obtuvo submission ID. Revisa los logs de spark-master."
+                sleep infinity
+              fi
+
+              echo "==> Job enviado: $SUBMISSION_ID — monitorizando via REST API..."
+
+              while true; do
+                STATE=$(curl -s "http://spark-master:6066/v1/submissions/status/$SUBMISSION_ID" \
+                  | tr -d ' \n' \
+                  | grep -o '"driverState":"[^"]*"' \
+                  | cut -d'"' -f4)
+                echo "[$(date '+%H:%M:%S')] Driver state: ${STATE:-UNKNOWN}"
+                case "$STATE" in
+                  FINISHED) echo "==> Streaming job finalizado. Manteniendo contenedor activo..."; sleep infinity ;;
+                  FAILED|KILLED|ERROR) echo "==> Job terminado con error: $STATE"; exit 1 ;;
+                esac
+                sleep 30
+              done
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "250m"
+              memory: "512Mi"
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "curl -s http://spark-master:6066/ > /dev/null"
+            initialDelaySeconds: 120
+            periodSeconds: 60
+            failureThreshold: 5

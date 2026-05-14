@@ -62,7 +62,7 @@ def strip_place(url):
     return url
   return p
 
-def get_flight_distance(client, origin, dest):
+def get_flight_distance(origin, dest):
   """Get the distance between a pair of airport codes from Cassandra"""
   query = "SELECT distance FROM origin_dest_distances WHERE origin = %s AND dest = %s"
   result = cassandra_session.execute(query, (origin, dest))

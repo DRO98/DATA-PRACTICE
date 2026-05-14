@@ -26,11 +26,15 @@ ENV ICEBERG_PACKAGES=org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,or
 CMD ["spark-submit", \
      "--class", "es.upm.dit.ging.predictor.MakePrediction", \
      "--master", "local[*]", \
-     "--packages", "org.mongodb.spark:mongo-spark-connector_2.13:10.4.1,org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1,org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262", \
+     "--packages", "org.mongodb.spark:mongo-spark-connector_2.13:10.4.1,org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1,com.datastax.spark:spark-cassandra-connector_2.13:3.5.1,org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262", \
      "--conf", "spark.hadoop.fs.s3a.endpoint=${MINIO_ENDPOINT}", \
      "--conf", "spark.hadoop.fs.s3a.access.key=${MINIO_ACCESS}", \
      "--conf", "spark.hadoop.fs.s3a.secret.key=${MINIO_SECRET}", \
      "--conf", "spark.hadoop.fs.s3a.path.style.access=true", \
      "--conf", "spark.hadoop.fs.s3a.threads.keepalivetime=60", \
      "--conf", "spark.hadoop.fs.s3a.connection.timeout=200000", \
+     "--conf", "spark.hadoop.fs.s3a.connection.establish.timeout=200000", \
+     "--conf", "spark.hadoop.fs.s3a.connection.ttl=300000", \
+     "--conf", "spark.hadoop.fs.s3a.multipart.purge.age=86400", \
+     "--conf", "spark.hadoop.fs.s3a.assumed.role.session.duration=1800000", \
      "/app/project/flight_prediction.jar"]
